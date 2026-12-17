@@ -5,6 +5,7 @@ import { api, ScoreRing, PhotoBanner, SectionTitle, ProgressBar, StatTile } from
 import { computeHealthScore, computeMissions, computeBadges, computeStreak, normalizeProfile, scoreLabel } from "../../lib/health.js";
 import { morningPlan, eveningReview, coachReply } from "../../lib/coach.js";
 import { searchFoods, nutritionFor } from "../../lib/foods.js";
+import { scaleMealAnalysis } from "../../lib/ai.js";
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const GOALS = [
@@ -644,7 +645,207 @@ function CoachScreen({ user, profile, today, days, localMode, dbState }) {
   );
 }
 
-/* ---------------- Food & Water ---------------- */
+/* ---------------- Food & Water: AI Food Scan + Meal Journal ---------------- */
+
+/** Client-side compression: max 1024px JPEG for analysis/saving + 320px
+ *  thumbnail for the journal grid, via canvas. Keeps uploads small and
+ *  under the server's ~1 MB journal cap. */
+async function compressMealPhoto(file) {
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  let source = bitmap;
+  let objectUrl = null;
+  if (!source) {
+    objectUrl = URL.createObjectURL(file);
+    source = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = objectUrl;
+    });
+  }
+  const render = (maxDim, quality) => {
+    const w = source.width || source.naturalWidth;
+    const h = source.height || source.naturalHeight;
+    const scale = Math.min(1, maxDim / Math.max(w, h));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(h * scale));
+    canvas.getContext("2d").drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/jpeg", quality);
+  };
+  let full = render(1024, 0.82);
+  if (full.length > 1_250_000) full = render(800, 0.65); // stay under ~1 MB decoded
+  const thumb = render(320, 0.7);
+  if (bitmap?.close) bitmap.close();
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  return {
+    imageBase64: full.split(",")[1] || "",
+    thumbBase64: thumb.split(",")[1] || "",
+    mimeType: "image/jpeg",
+    previewUrl: full,
+  };
+}
+
+const PORTIONS = [0.5, 1, 1.5, 2];
+const MACRO_BARS = [
+  { key: "protein", label: "Protein", unit: "g", ref: 75, color: "linear-gradient(90deg,#14c38e,#0b6b5c)" },
+  { key: "carbs", label: "Carbs", unit: "g", ref: 275, color: "linear-gradient(90deg,#f59e0b,#f97316)" },
+  { key: "fat", label: "Fat", unit: "g", ref: 78, color: "linear-gradient(90deg,#fb7185,#e11d48)" },
+  { key: "fiber", label: "Fiber", unit: "g", ref: 30, color: "linear-gradient(90deg,#a3e635,#65a30d)" },
+  { key: "sugar", label: "Sugar", unit: "g", ref: 50, color: "linear-gradient(90deg,#8b7cf6,#6d28d9)" },
+  { key: "sodiumMg", label: "Sodium", unit: "mg", ref: 2300, color: "linear-gradient(90deg,#38bdf8,#0284c7)" },
+];
+
+function MacroBars({ totals }) {
+  return (
+    <div style={{ display: "grid", gap: 11 }}>
+      {MACRO_BARS.map((m) => (
+        <div key={m.key}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5, marginBottom: 5 }}>
+            <span style={{ fontWeight: 700 }}>{m.label}</span>
+            <span className="num muted" style={{ fontWeight: 800 }}>{totals[m.key] ?? 0}{m.unit}</span>
+          </div>
+          <ProgressBar value={((totals[m.key] || 0) / m.ref) * 100} color={m.color} />
+        </div>
+      ))}
+      <div className="muted small">Bars show share of a typical daily reference. Water in meal ≈ {totals.waterMl ?? 0} ml.</div>
+    </div>
+  );
+}
+
+/** Full meal analysis card — used for a fresh scan and journal detail. */
+function MealResult({ analysis, photoUrl, portion, onPortion, portionBusy, savedLabel }) {
+  const a = analysis;
+  if (!a?.totals) return null;
+  return (
+    <div className="fade-rise" style={{ marginTop: 14 }}>
+      {photoUrl && (
+        <div className="scan-wrap">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={photoUrl} alt={a.mealName} style={{ height: 220 }} />
+        </div>
+      )}
+      <h2 style={{ fontSize: 21, marginTop: 14 }}>{a.mealName}</h2>
+      <p className="muted" style={{ lineHeight: 1.55, fontSize: 14.5, marginTop: 5 }}>{a.aiDescription}</p>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 11 }}>
+        <span className="chip on"><Icon name="sparkle" size={13} /> {a.source === "gemini" ? "Gemini AI" : "Rule-based estimate"}</span>
+        <span className="chip">Estimate</span>
+        {savedLabel && <span className="chip on"><Icon name="check" size={13} /> {savedLabel}</span>}
+      </div>
+
+      <div style={{ display: "flex", gap: 16, alignItems: "center", marginTop: 16 }}>
+        <ScoreRing score={a.healthScore} size={112} label="Meal health" />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div className="num" style={{ fontSize: 42, fontWeight: 800, lineHeight: 1 }}>{a.totals.kcal}<span style={{ fontSize: 17, color: "var(--muted)" }}> kcal</span></div>
+          <div className="muted" style={{ fontSize: 14, marginTop: 7, lineHeight: 1.5 }}>
+            {a.healthVerdict} · {a.dailyContext?.percentOfDailyGoal}% of your {a.dailyContext?.dailyGoalKcal?.toLocaleString()} kcal daily goal
+          </div>
+          <div style={{ marginTop: 9 }}><ProgressBar value={a.dailyContext?.percentOfDailyGoal || 0} /></div>
+        </div>
+      </div>
+
+      <div style={{ marginTop: 18 }}><MacroBars totals={a.totals} /></div>
+
+      {(a.items || []).length > 0 && (
+        <div style={{ marginTop: 14 }}>
+          {a.items.map((item, i) => (
+            <div key={i} className="list-row" style={{ padding: "9px 0" }}>
+              <div style={{ flex: 1 }}>
+                <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
+                <div className="muted small">~{item.portionGrams}g · P {item.protein}g C {item.carbs}g F {item.fat}g · {item.confidence} confidence</div>
+              </div>
+              <span className="num" style={{ fontWeight: 800 }}>{item.kcal} kcal</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <section className="night" style={{ padding: 18, marginTop: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+          <strong style={{ display: "flex", gap: 8, alignItems: "center" }}><Icon name="clock" size={18} /> Digestion</strong>
+          <span className="chip" style={{ background: "rgba(255,255,255,.16)", color: "#fff", borderColor: "transparent" }}>{a.digestion?.heaviness}</span>
+        </div>
+        <div className="num" style={{ fontSize: 27, fontWeight: 800, marginTop: 10 }}>{a.digestion?.estimatedTime}</div>
+        <p style={{ opacity: 0.9, fontSize: 14, lineHeight: 1.55, marginTop: 6 }}>{a.digestion?.notes}</p>
+        <ul style={{ listStyle: "none", display: "grid", gap: 7, marginTop: 11 }}>
+          {(a.digestion?.tips || []).map((tip, i) => (
+            <li key={i} style={{ display: "flex", gap: 9, fontSize: 13.5, lineHeight: 1.5 }}>
+              <span style={{ color: "#a3e635", flex: "none" }}><Icon name="check" size={15} /></span>{tip}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <div className="stat-tiles" style={{ gridTemplateColumns: "1fr 1fr 1fr", marginTop: 14 }}>
+        <StatTile icon="steps" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Walk it off" value={`${a.burnEquivalents?.walkingMinutes} min`} />
+        <StatTile icon="flame" grad="linear-gradient(145deg,#f59e0b,#f97316)" label="Run" value={`${a.burnEquivalents?.runningMinutes} min`} />
+        <StatTile icon="activity" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label="Cycle" value={`${a.burnEquivalents?.cyclingMinutes} min`} />
+      </div>
+
+      {((a.positives || []).length > 0 || (a.watchOuts || []).length > 0) && (
+        <div style={{ display: "grid", gap: 12, marginTop: 14 }}>
+          {(a.positives || []).length > 0 && (
+            <section className="glass" style={{ padding: 16 }}>
+              <strong style={{ color: "var(--teal)" }}>The good</strong>
+              <ul style={{ listStyle: "none", display: "grid", gap: 7, marginTop: 9 }}>
+                {a.positives.map((x, i) => (
+                  <li key={i} style={{ display: "flex", gap: 9, fontSize: 14, lineHeight: 1.5 }}>
+                    <span style={{ color: "var(--emerald)", flex: "none" }}><Icon name="check" size={16} /></span>{x}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {(a.watchOuts || []).length > 0 && (
+            <section className="glass" style={{ padding: 16 }}>
+              <strong style={{ color: "#b45309" }}>Watch out</strong>
+              <ul style={{ listStyle: "none", display: "grid", gap: 7, marginTop: 9 }}>
+                {a.watchOuts.map((x, i) => (
+                  <li key={i} style={{ display: "flex", gap: 9, fontSize: 14, lineHeight: 1.5 }}>
+                    <span style={{ color: "#f59e0b", flex: "none" }}><Icon name="flame" size={16} /></span>{x}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      )}
+
+      <section className="glass glass-strong" style={{ padding: 16, marginTop: 12, display: "grid", gap: 12 }}>
+        <div>
+          <strong style={{ fontSize: 14.5 }}>Healthier swap</strong>
+          <p className="muted" style={{ fontSize: 14, lineHeight: 1.55, marginTop: 4 }}>{a.healthierSwap}</p>
+        </div>
+        <div>
+          <strong style={{ fontSize: 14.5 }}>Next meal</strong>
+          <p className="muted" style={{ fontSize: 14, lineHeight: 1.55, marginTop: 4 }}>{a.nextMealSuggestion}</p>
+        </div>
+      </section>
+
+      <div style={{ marginTop: 16 }}>
+        <div className="label">Portion size {portionBusy ? "· updating…" : ""}</div>
+        <div style={{ display: "flex", gap: 8 }}>
+          {PORTIONS.map((p) => (
+            <button key={p} disabled={portionBusy} onClick={() => onPortion(p)}
+              className={`chip ${portion === p ? "on" : ""}`}
+              style={{ flex: 1, justifyContent: "center", padding: "11px 0", fontSize: 15, fontWeight: 800 }}
+              aria-pressed={portion === p}>
+              {p}×
+            </button>
+          ))}
+        </div>
+        <p className="muted small" style={{ marginTop: 8, lineHeight: 1.5 }}>
+          Ate more or less than the photo suggests? Adjust — calories, digestion and your day total update together.
+        </p>
+      </div>
+
+      <p className="muted small" style={{ marginTop: 12, lineHeight: 1.55 }}>
+        {a.note} Nutrition from a photo is an estimate, not exact — and wellness guidance only, not medical advice.
+      </p>
+    </div>
+  );
+}
+
 function FoodScreen({ today, profile, logActivity, localMode, dbState, enqueue }) {
   const [query, setQuery] = useState("");
   const [foods, setFoods] = useState(() => searchFoods("biryani"));
@@ -652,49 +853,154 @@ function FoodScreen({ today, profile, logActivity, localMode, dbState, enqueue }
   const [grams, setGrams] = useState(300);
   const [entries, setEntries] = useState(() => loadLocal("vh_food_today", { date: todayStr(), entries: [] }).date === todayStr()
     ? loadLocal("vh_food_today", { entries: [] }).entries : []);
-  const [photo, setPhoto] = useState(null);
-  const [photoFile, setPhotoFile] = useState(null);
+  const [photo, setPhoto] = useState(null); // {imageBase64, thumbBase64, mimeType, previewUrl}
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [description, setDescription] = useState("");
   const [scan, setScan] = useState(null);
+  const [scanBase, setScanBase] = useState(null); // analysis at 1x, for local rescaling
+  const [portion, setPortion] = useState(1);
+  const [portionBusy, setPortionBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const [journal, setJournal] = useState(null); // {total,todayCount,todayKcal,meals}
+  const [journalState, setJournalState] = useState("loading"); // loading|ready|error|local
+  const [detail, setDetail] = useState(null);
+  const [detailBusy, setDetailBusy] = useState(false);
+  const [editDesc, setEditDesc] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const detailRef = useRef(null);
+  const connected = !localMode && dbState === "connected";
+
+  const refreshEntries = useCallback(async () => {
+    if (!connected) return;
+    const res = await api(`/api/food-log?date=${todayStr()}`).catch(() => ({ ok: false }));
+    if (res.ok) setEntries(res.entries);
+  }, [connected]);
+
+  const refreshJournal = useCallback(async () => {
+    if (!connected) { setJournalState("local"); return; }
+    const res = await api("/api/meals?limit=30").catch(() => ({ ok: false }));
+    if (res.ok) { setJournal(res); setJournalState("ready"); }
+    else setJournalState("error");
+  }, [connected]);
+
+  useEffect(() => { refreshEntries(); refreshJournal(); }, [refreshEntries, refreshJournal]);
+
+  const onPhoto = async (file) => {
+    if (!file) return;
+    setError(""); setMsg(""); setPhotoBusy(true);
+    try {
+      const compressed = await compressMealPhoto(file);
+      setPhoto(compressed);
+      setScan(null); setScanBase(null); setPortion(1);
+    } catch {
+      setError("Couldn't read that photo on this device. Try a JPEG or PNG from your library.");
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
 
   const runScan = async () => {
-    if (!photoFile) return;
-    if (localMode || dbState !== "connected") {
-      setMsg("AI food scan needs your account + database connection. Search the dish below for an estimate meanwhile.");
+    if (!photo || scanning) return;
+    if (!connected) {
+      setError("AI food scan and the Meal Journal need your account + database connection. Search the dish below for an estimate meanwhile.");
       return;
     }
-    setScanning(true); setScan(null);
-    const imageBase64 = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
-      reader.readAsDataURL(photoFile);
-    });
-    const res = await api("/api/food-scan", { method: "POST", body: { imageBase64, mimeType: photoFile.type } })
-      .catch(() => ({ ok: false, message: "Network error — search the dish instead." }));
+    setScanning(true); setError(""); setMsg("");
+    const res = await api("/api/food-scan", {
+      method: "POST",
+      body: {
+        imageBase64: photo.imageBase64,
+        thumbBase64: photo.thumbBase64,
+        mimeType: photo.mimeType,
+        description: description.trim() || undefined,
+        save: true,
+        date: todayStr(),
+      },
+    }).catch(() => ({ ok: false, message: "Network error — check your connection and try again." }));
     setScanning(false);
-    if (res.ok) setScan(res);
-    else setMsg(res.message || "AI scan unavailable — search the dish below for an estimate.");
-  };
-
-  const confirmScanItem = async (item) => {
-    const entry = { id: `scan-${Date.now()}`, name: item.name, grams: item.portionGrams, kcal: item.kcal, protein: item.protein, carbs: item.carbs, fat: item.fat };
-    const next = [...entries, entry];
-    setEntries(next);
-    saveLocal("vh_food_today", { date: todayStr(), entries: next });
-    if (!localMode && dbState === "connected") {
-      const res = await api("/api/food-log", { method: "POST", body: { date: todayStr(), name: item.name, grams: item.portionGrams, kcal: item.kcal, protein: item.protein, carbs: item.carbs, fat: item.fat } }).catch(() => ({ ok: false }));
-      setMsg(res.ok ? `${item.name} logged — ${item.kcal} kcal (AI estimate).` : "Saved on this device — will sync when you're back online.");
-    } else {
-      setMsg(`${item.name} saved on this device (not yet synced) — ${item.kcal} kcal (AI estimate).`);
+    if (!res.ok) {
+      setError(res.message || res.error || "Scan failed — search the dish below for an estimate.");
+      return;
     }
-    setScan((prev) => prev ? { ...prev, items: prev.items.filter((i) => i !== item) } : prev);
+    setScan(res);
+    setScanBase(res);
+    setPortion(1);
+    if (res.savedMealId) {
+      setMsg(`Saved to your Meal Journal — ${res.totals.kcal} kcal added to today (counted once).`);
+      refreshJournal();
+      refreshEntries();
+    } else if (res.saveError) {
+      setError(res.saveError.message);
+    }
   };
 
-  useEffect(() => {
-    if (localMode || dbState !== "connected") return;
-    api(`/api/food-log?date=${todayStr()}`).then((res) => { if (res.ok) setEntries(res.entries); }).catch(() => {});
-  }, [localMode, dbState]);
+  const changeScanPortion = async (p) => {
+    if (!scan || p === portion || portionBusy) return;
+    if (!scan.savedMealId) {
+      setPortion(p);
+      setScan(scaleMealAnalysis(scanBase, p, { portionMultiplier: p }));
+      return;
+    }
+    setPortionBusy(true);
+    const res = await api(`/api/meals/${scan.savedMealId}`, {
+      method: "PATCH", body: { portionMultiplier: p },
+    }).catch(() => ({ ok: false }));
+    setPortionBusy(false);
+    if (res.ok) {
+      setPortion(p);
+      setScan({ ...res.meal.ai, savedMealId: scan.savedMealId });
+      refreshJournal();
+      refreshEntries();
+    } else {
+      setError("Couldn't update the portion — check your connection and try again.");
+    }
+  };
+
+  const openDetail = async (id) => {
+    setDetailBusy(true); setConfirmDelete(false);
+    const res = await api(`/api/meals/${id}`).catch(() => ({ ok: false }));
+    setDetailBusy(false);
+    if (res.ok) {
+      setDetail(res.meal);
+      setEditDesc(res.meal.description || "");
+      requestAnimationFrame(() => detailRef.current?.scrollIntoView({ behavior: "smooth" }));
+    } else {
+      setError("Couldn't open that meal — check your connection and try again.");
+    }
+  };
+
+  const patchDetail = async (body) => {
+    if (!detail || detailBusy) return false;
+    setDetailBusy(true);
+    const res = await api(`/api/meals/${detail.id}`, { method: "PATCH", body }).catch(() => ({ ok: false }));
+    setDetailBusy(false);
+    if (res.ok) {
+      setDetail(res.meal);
+      refreshJournal();
+      refreshEntries();
+      return true;
+    }
+    setError("Couldn't save that change — check your connection and try again.");
+    return false;
+  };
+
+  const deleteDetail = async () => {
+    if (!detail || detailBusy) return;
+    setDetailBusy(true);
+    const res = await api(`/api/meals/${detail.id}`, { method: "DELETE" }).catch(() => ({ ok: false }));
+    setDetailBusy(false);
+    if (res.ok) {
+      setDetail(null);
+      setConfirmDelete(false);
+      setMsg("Meal deleted — its calories were removed from that day's total too.");
+      refreshJournal();
+      refreshEntries();
+    } else {
+      setError("Couldn't delete that meal — check your connection and try again.");
+    }
+  };
 
   const search = async (q) => {
     setQuery(q);
@@ -709,7 +1015,7 @@ function FoodScreen({ today, profile, logActivity, localMode, dbState, enqueue }
     const next = [...entries, entry];
     setEntries(next);
     saveLocal("vh_food_today", { date: todayStr(), entries: next });
-    if (!localMode && dbState === "connected") {
+    if (connected) {
       const res = await api("/api/food-log", { method: "POST", body: { date: todayStr(), foodId: selected.id, grams } }).catch(() => ({ ok: false }));
       setMsg(res.ok ? `${selected.name} logged — ${n.kcal} kcal.` : "Saved on this device — will sync when you're back online.");
       if (!res.ok) enqueue({ path: "/api/food-log", method: "POST", body: { date: todayStr(), foodId: selected.id, grams } });
@@ -722,59 +1028,165 @@ function FoodScreen({ today, profile, logActivity, localMode, dbState, enqueue }
 
   const totalKcal = entries.reduce((s, e) => s + (e.kcal || 0), 0);
   const waterPct = Math.min(100, ((today.waterMl || 0) / profile.waterGoalMl) * 100);
+  const fmtWhen = (iso) => new Date(iso).toLocaleString([], { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 
   return (
     <div className="fade-rise">
       <header className="screen-head"><h1 style={{ fontSize: 26 }}>Food &amp; Water</h1><span className="chip on">{totalKcal} kcal today</span></header>
 
       <section className="glass glass-strong" style={{ padding: 16 }}>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 13 }}>
+          <div className="icon-tile" style={{ background: "linear-gradient(145deg,#f59e0b,#f97316)", width: 42, height: 42 }}><Icon name="camera" size={21} /></div>
+          <div>
+            <strong style={{ fontSize: 17 }}>AI Food Scan</strong>
+            <div className="muted small">Photo in — calories, digestion &amp; everything about your meal out.</div>
+          </div>
+        </div>
         <div className="scan-wrap">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={photo || PHOTOS.biryani} alt="Chicken biryani" />
-          <div className="scanline" />
+          <img src={photo?.previewUrl || PHOTOS.biryani} alt={photo ? "Your meal" : "Chicken biryani"} style={{ height: 220 }} />
+          {scanning && <div className="scanline" />}
+          {scanning && (
+            <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", gap: 10, alignItems: "center", justifyContent: "center", background: "rgba(6,46,40,.45)", color: "#fff", fontWeight: 800 }}>
+              <span className="spinner" />
+              Analysing your meal…
+            </div>
+          )}
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 14, gap: 10 }}>
-          <div>
-            <strong>Chicken Biryani</strong>
-            <div className="muted small">~164 kcal / 100g · 300g plate ≈ 492 kcal</div>
-          </div>
-          <button className="btn btn-primary" style={{ padding: "10px 16px", fontSize: 13.5 }}
-            onClick={() => { setSelected(searchFoods("chicken biryani")[0]); setGrams(300); }}>Log 300g</button>
+        <div style={{ display: "flex", gap: 10, marginTop: 13 }}>
+          <label className="btn btn-primary" style={{ flex: 1, cursor: "pointer" }}>
+            <Icon name="camera" size={18} /> Capture
+            <input type="file" accept="image/*" capture="environment" hidden
+              onChange={(e) => { onPhoto(e.target.files?.[0]); e.target.value = ""; }} />
+          </label>
+          <label className="btn btn-ghost" style={{ flex: 1, cursor: "pointer" }}>
+            <Icon name="plus" size={18} /> Upload
+            <input type="file" accept="image/*" hidden
+              onChange={(e) => { onPhoto(e.target.files?.[0]); e.target.value = ""; }} />
+          </label>
         </div>
-        <label className="btn btn-ghost btn-block" style={{ marginTop: 12, cursor: "pointer" }}>
-          <Icon name="camera" size={18} /> Add your meal photo
-          <input type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(e) => {
-            const f = e.target.files?.[0];
-            if (f) { setPhoto(URL.createObjectURL(f)); setPhotoFile(f); setScan(null); }
-          }} />
-        </label>
-        {photoFile && (
-          <button className="btn btn-amber btn-block" style={{ marginTop: 12 }} onClick={runScan} disabled={scanning}>
-            {scanning ? <span className="spinner" /> : <><Icon name="sparkle" size={17} /> AI scan this meal</>}
-          </button>
-        )}
-        <p className="muted small" style={{ marginTop: 10, lineHeight: 1.5 }}>
-          AI scan (Gemini) estimates the dish and portion — you confirm or edit before anything is logged.
-          The photo is sent to Google for recognition; free-tier prompts may be used by Google to improve its products.
-          No AI key yet? Search the dish below instead.
+        {photoBusy && <p className="muted small" style={{ marginTop: 10 }}>Preparing your photo…</p>}
+        <div className="field" style={{ marginTop: 13, marginBottom: 0 }}>
+          <label className="label" htmlFor="vh-meal-desc">Describe it (optional — helps the AI)</label>
+          <input id="vh-meal-desc" className="input" value={description} maxLength={500}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="e.g. chicken biryani 300g with raita, less oil" />
+        </div>
+        <button className="btn btn-amber btn-block" style={{ marginTop: 13 }} onClick={runScan} disabled={!photo || scanning || photoBusy}>
+          {scanning ? <span className="spinner" /> : <><Icon name="sparkle" size={17} /> {photo ? "Scan my meal" : "Add a photo to scan"}</>}
+        </button>
+        <p className="muted small" style={{ marginTop: 10, lineHeight: 1.55 }}>
+          The photo is compressed on your phone, sent to Google Gemini for recognition, and saved to your
+          private Meal Journal. Free-tier prompts may be used by Google to improve its products.
+          No description needed — the AI detects the dish; adding one (with grams) makes it sharper.
         </p>
         {scan && (
-          <div className="night fade-rise" style={{ padding: 16, marginTop: 12 }}>
-            <strong>AI estimate · ~{scan.totalKcal} kcal total</strong>
-            <div className="small" style={{ opacity: 0.85, margin: "5px 0 12px", lineHeight: 1.5 }}>{scan.note}</div>
-            {scan.items.map((item, i) => (
-              <div key={i} style={{ display: "flex", gap: 10, alignItems: "center", padding: "9px 0", borderTop: i ? "1px solid rgba(255,255,255,.16)" : "none" }}>
-                <div style={{ flex: 1 }}>
-                  <strong style={{ fontSize: 14.5 }}>{item.name}</strong>
-                  <div className="small" style={{ opacity: 0.85 }}>~{item.portionGrams}g · {item.kcal} kcal · P {item.protein}g C {item.carbs}g F {item.fat}g · {item.confidence} confidence</div>
-                </div>
-                <button className="btn btn-primary" style={{ padding: "9px 15px", fontSize: 13, flex: "none" }} onClick={() => confirmScanItem(item)}>Log it</button>
-              </div>
-            ))}
-            {scan.items.length === 0 && <div className="small">All items logged. Search below to add anything else.</div>}
-          </div>
+          <MealResult analysis={scan} photoUrl={null} portion={portion}
+            onPortion={changeScanPortion} portionBusy={portionBusy}
+            savedLabel={scan.savedMealId ? "Saved to Meal Journal" : null} />
         )}
       </section>
+
+      {error && <div className="error-box" style={{ marginTop: 12 }}>{error}</div>}
+      {msg && <div className="ok-box" style={{ marginTop: 12 }}>{msg}</div>}
+
+      <SectionTitle action={journal ? <span className="chip on">{journal.todayCount} today · {journal.todayKcal} kcal</span> : null}>
+        Meal Journal
+      </SectionTitle>
+      {journalState === "local" && (
+        <section className="glass" style={{ padding: 18 }}>
+          <p className="muted" style={{ lineHeight: 1.55, fontSize: 14.5 }}>
+            Sign in with your account to save meal photos to your journal and see them here across devices.
+          </p>
+        </section>
+      )}
+      {journalState === "loading" && (
+        <section className="glass" style={{ padding: 18, display: "flex", gap: 11, alignItems: "center" }}>
+          <span className="spinner" style={{ borderColor: "rgba(11,107,92,.25)", borderTopColor: "#0b6b5c" }} />
+          <span className="muted">Loading your Meal Journal…</span>
+        </section>
+      )}
+      {journalState === "error" && (
+        <section className="glass" style={{ padding: 18 }}>
+          <p className="muted" style={{ lineHeight: 1.55, fontSize: 14.5 }}>Couldn't load your Meal Journal right now.</p>
+          <button className="btn btn-ghost" style={{ marginTop: 11 }} onClick={() => { setJournalState("loading"); refreshJournal(); }}>Try again</button>
+        </section>
+      )}
+      {journalState === "ready" && journal && journal.meals.length === 0 && (
+        <section className="glass" style={{ padding: 20, textAlign: "center" }}>
+          <div className="icon-tile" style={{ background: "linear-gradient(145deg,#14c38e,#0b6b5c)", margin: "0 auto 11px" }}><Icon name="food" size={22} /></div>
+          <strong>No meals yet</strong>
+          <p className="muted" style={{ lineHeight: 1.55, fontSize: 14.5, marginTop: 5 }}>
+            Scan your first meal above — its photo, calories and digestion notes will live here.
+          </p>
+        </section>
+      )}
+
+      {detail && (
+        <section ref={detailRef} className="glass glass-strong fade-rise" style={{ padding: 16, marginBottom: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span className="chip">{fmtWhen(detail.createdAt)}</span>
+            <button aria-label="Close meal" onClick={() => setDetail(null)} style={{ fontWeight: 800, color: "var(--muted)", fontSize: 17 }}>✕</button>
+          </div>
+          <MealResult analysis={detail.ai} photoUrl={detail.imageDataUrl}
+            portion={detail.portionMultiplier}
+            onPortion={(p) => patchDetail({ portionMultiplier: p })}
+            portionBusy={detailBusy} savedLabel="In your Meal Journal" />
+          <div className="field" style={{ marginTop: 14, marginBottom: 0 }}>
+            <label className="label" htmlFor="vh-meal-edit">Your description</label>
+            <input id="vh-meal-edit" className="input" value={editDesc} maxLength={500}
+              onChange={(e) => setEditDesc(e.target.value)} placeholder="Add a note about this meal" />
+          </div>
+          <button className="btn btn-ghost btn-block" style={{ marginTop: 11 }} disabled={detailBusy || editDesc === (detail.description || "")}
+            onClick={async () => { if (await patchDetail({ description: editDesc })) setMsg("Description updated."); }}>
+            Save description
+          </button>
+          {!confirmDelete ? (
+            <button className="btn btn-block" style={{ marginTop: 11, background: "rgba(225,29,72,.1)", color: "#be123c" }}
+              disabled={detailBusy} onClick={() => setConfirmDelete(true)}>
+              <Icon name="trash" size={17} /> Delete this meal
+            </button>
+          ) : (
+            <div style={{ display: "flex", gap: 10, marginTop: 11 }}>
+              <button className="btn" style={{ flex: 1, background: "linear-gradient(135deg,#fb7185,#e11d48)", color: "#fff" }}
+                disabled={detailBusy} onClick={deleteDetail}>
+                {detailBusy ? <span className="spinner" /> : "Yes, delete"}
+              </button>
+              <button className="btn btn-ghost" style={{ flex: 1 }} disabled={detailBusy} onClick={() => setConfirmDelete(false)}>
+                Keep it
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {journalState === "ready" && journal && journal.meals.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          {journal.meals.map((meal) => (
+            <button key={meal.id} onClick={() => openDetail(meal.id)} disabled={detailBusy}
+              className="glass" style={{ padding: 0, overflow: "hidden", textAlign: "left", borderRadius: 22 }}>
+              {meal.thumbDataUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={meal.thumbDataUrl} alt={meal.mealName} style={{ width: "100%", height: 104, objectFit: "cover", display: "block" }} />
+              ) : (
+                <div style={{ height: 104, display: "grid", placeItems: "center", background: "linear-gradient(145deg,#14c38e,#0b6b5c)", color: "#fff" }}>
+                  <Icon name="food" size={34} />
+                </div>
+              )}
+              <div style={{ padding: "11px 13px 13px" }}>
+                <strong style={{ fontSize: 14, display: "block", lineHeight: 1.35 }}>{meal.mealName}</strong>
+                <div className="muted small" style={{ marginTop: 4 }}>{fmtWhen(meal.createdAt)}</div>
+                <div style={{ display: "flex", gap: 7, marginTop: 9, flexWrap: "wrap" }}>
+                  <span className="chip on" style={{ padding: "3px 10px", fontSize: 12 }}>{meal.kcal} kcal</span>
+                  {meal.healthScore != null && (
+                    <span className="chip" style={{ padding: "3px 10px", fontSize: 12 }}>Health {meal.healthScore}</span>
+                  )}
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
 
       <SectionTitle>Search desi &amp; everyday food</SectionTitle>
       <div className="glass glass-strong" style={{ display: "flex", gap: 9, padding: 8, borderRadius: 999, alignItems: "center" }}>
@@ -804,7 +1216,6 @@ function FoodScreen({ today, profile, logActivity, localMode, dbState, enqueue }
           <button className="btn btn-amber btn-block" style={{ marginTop: 12 }} onClick={addFood}>Add to today</button>
         </section>
       )}
-      {msg && <div className="ok-box" style={{ marginTop: 12 }}>{msg}</div>}
 
       {entries.length > 0 && (
         <>

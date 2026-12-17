@@ -32,9 +32,10 @@ Wellness only — not medical advice/diagnosis.
 
 Real AI in v1, server-side only (`lib/ai.js`): AI Coach chat with logged
 context + conversation history (English/Urdu), Morning Plan / Evening Review
-(cached once per user per day in `ai_cache`), and food-photo recognition
-(`POST /api/food-scan`, desi-aware, structured JSON estimate the user confirms
-before logging). Model IDs verified against official Gemini docs 2026-12-17:
+(cached once per user per day in `ai_cache`), and AI Food Scan + Meal Journal (`POST /api/food-scan`, desi-aware: the user
+captures/uploads a food photo, optionally describes it, and gets calories,
+full macros, a meal health score, digestion estimate, burn equivalents and
+swaps — saved with the photo to their private Meal Journal, see below). Model IDs verified against official Gemini docs 2026-12-17:
 default `gemini-3.1-flash-lite` (stable, multimodal, free tier) for both chat
 and vision; override with `GEMINI_MODEL_CHAT` / `GEMINI_MODEL_VISION`.
 Safety system prompt: wellness only, no diagnosis/treatment, red flags →
@@ -109,12 +110,37 @@ JSON envelope `{ok:true,…}` / `{ok:false,error:"…"}`. Auth: httpOnly cookie
 - `GET /api/foods?q=biryani` → `{ok,foods:[{id,name,kcalPer100g,protein,carbs,fat}]}` (46 desi + everyday items; works even while DB pending)
 - `POST /api/food-log {date,foodId|name,grams}` → `{ok,entry,totalKcal}` · `GET /api/food-log?date=`
 - `GET|POST /api/medicines {name,dose,times:[]}` · `DELETE /api/medicines?id=`
-- `POST /api/food-scan` (auth; JSON `{imageBase64,mimeType}` or multipart `image`, ≤4 MB JPEG/PNG/WebP) → `{ok,items:[{name,portionGrams,kcal,protein,carbs,fat,confidence}],totalKcal,note,source:"gemini",estimate:true}` — user confirms, then logs via `/api/food-log`
+- `POST /api/food-scan` (auth; JSON `{imageBase64,thumbBase64?,mimeType,description?,save?,portionMultiplier?,date?}` or multipart `image` file + same fields; ≤4 MB JPEG/PNG/WebP for analysis) → full meal analysis:
+  `{ok,mealName,aiDescription,userDescription,items:[{name,portionGrams,kcal,protein,carbs,fat,fiber,sugar,sodiumMg,waterMl,confidence}],totals:{kcal,protein,carbs,fat,fiber,sugar,sodiumMg,waterMl},totalKcal,healthScore,healthVerdict,digestion:{estimatedTime,estimatedHours,heaviness:"light"|"moderate"|"heavy",notes,tips[]},burnEquivalents:{walkingMinutes,runningMinutes,cyclingMinutes},dailyContext:{percentOfDailyGoal,dailyGoalKcal},positives[],watchOuts[],healthierSwap,nextMealSuggestion,portionMultiplier,estimate:true,source:"gemini"|"rules",savedMealId,note}`
+  (backward compatible: `items[].{name,portionGrams,kcal,protein,carbs,fat,confidence}`, `totalKcal`, `note` unchanged).
+  `description` (optional, e.g. "chicken biryani 300g with raita") is passed to Gemini as a hint and improves detection; without it the dish is auto-detected. `dailyGoalKcal` is `profile.calorieGoal` when set, else 2000. Health score, digestion and burn equivalents are computed deterministically from the macros in `lib/ai.js` (shared pure functions), so Gemini and fallback agree. When Gemini is unconfigured, over the per-user daily limit (10/day, `aiLimitReached:true`), or errors/quota, the **same shape** returns from the rule-based fallback (`source:"rules"`, description matched against the 46-food database; a vague/no description yields an honest low-confidence typical-plate estimate). With `save:true` the photo + analysis are stored in the Meal Journal and `savedMealId` is set; a save failure (journal full / photo >~1 MB decoded) still returns the analysis with `savedMealId:null` + `saveError:{error,message}`. Clients should compress before sending (iOS PWA: max 1024px JPEG + 320px thumb via canvas; Android: do the same).
+- `GET /api/meals?date=&limit=&offset=` (auth, own meals only, newest first; `date` filters by save day) → `{ok,total,todayCount,todayKcal,meals:[{id,thumbDataUrl,mealName,description,kcal,healthScore,createdAt}]}`
+- `GET /api/meals/[id]` → `{ok,meal:{id,imageDataUrl,thumbDataUrl,mealName,description,kcal,healthScore,portionMultiplier,ai,createdAt}}` (`ai` = the full analysis above)
+- `PATCH /api/meals/[id] {description?,portionMultiplier?}` → `{ok,meal}` — `portionMultiplier` is absolute vs the original scan (0.5/1/1.5/2); the stored analysis rescales and derived fields recompute.
+- `DELETE /api/meals/[id]` → `{ok,deleted:true,id}`. Ownership on every verb: another user's meal is `404`, same as missing.
 - `GET /api/health` → `{ok,db:"connected"|"pending",ai:"gemini"|"rules-fallback",version}`
 - Admin: `GET /api/admin/setup` → `{setupRequired,configured,email}`,
   `POST /api/admin/setup {email,password,confirmPassword}` (once only, then `409`),
-  `POST /api/admin/login {email,password}`, `GET /api/admin/overview`,
-  `GET /api/admin/users?search=&platform=`, `GET /api/admin/users/[id]`
+  `POST /api/admin/login {email,password}`, `GET /api/admin/overview`
+  (includes `total_meals,meals_today,meal_users,avg_meal_kcal`),
+  `GET /api/admin/users?search=&platform=` and `GET /api/admin/users/[id]`
+  (both include per-user `mealsCount` + `avgMealKcal` — counts only,
+  admin never receives meal photos)
+
+### Meal Journal storage & calorie counting (no double counting)
+
+`meal_photos` (auto-created idempotently + `schema.sql`): `id, user_id,
+image_data` (base64, server cap ~1 MB decoded), `thumb_data` (≤256 KB),
+`mime, description, ai` JSONB (full analysis), `total_kcal, health_score,
+food_log_id, portion_multiplier, created_at`; index `(user_id, created_at
+DESC)`; cap **300 meals/user** (`409 meal_journal_full` with a clear
+message). Saving a meal inserts **one** linked `food_log` row
+(`meal_photos.food_log_id`) for the meal totals on that date, so the day's
+food total includes the meal exactly once — the journal is never summed
+separately. `DELETE` removes the linked row (calories leave that day);
+portion `PATCH` updates it in place. Manual `/api/food-log` entries are
+unaffected, and clients must **not** also log scan items via
+`/api/food-log` when `save:true` was used.
 
 Passwords are scrypt-hashed; session tokens are stored SHA-256-hashed at rest.
 Every user tracks platform, created and last-active; login/activity update
@@ -124,7 +150,7 @@ last-active and log events (visible in admin user detail).
 
 ```bash
 npm install
-npm test        # node test runner: auth, health score, validation, admin guard, foods, coach
+npm test        # node test runner: auth, health score, validation, admin guard, foods, coach, AI meal analysis + Meal Journal
 npm run build
 npm start
 ```

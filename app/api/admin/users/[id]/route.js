@@ -23,6 +23,10 @@ export async function GET(req, { params }) {
     WHERE user_id = ${id} ORDER BY created_at DESC LIMIT 20`;
   const medicines = await sql`
     SELECT name, dose, times FROM medicines WHERE user_id = ${id} AND active = true`;
+  const [mealStats] = await sql`
+    SELECT COUNT(*)::int AS meals_count,
+      COALESCE(ROUND(AVG(total_kcal)), 0)::int AS avg_meal_kcal
+    FROM meal_photos WHERE user_id = ${id}`;
   const summary = summarize(days, user.profile, new Date().toISOString().slice(0, 10));
   return ok({
     user: publicUser(user),
@@ -38,6 +42,8 @@ export async function GET(req, { params }) {
       date: f.date instanceof Date ? f.date.toISOString().slice(0, 10) : String(f.date).slice(0, 10),
       name: f.name, grams: Number(f.grams), kcal: f.kcal,
     })),
+    mealsCount: mealStats?.meals_count ?? 0,
+    avgMealKcal: mealStats?.meals_count ? mealStats.avg_meal_kcal : null,
     medicines: medicines.map((m) => ({ name: m.name, dose: m.dose, times: m.times || [] })),
   });
 }

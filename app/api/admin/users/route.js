@@ -12,11 +12,17 @@ export async function GET(req) {
   const like = `%${search}%`;
   const rows = await sql`
     SELECT u.id, u.name, u.email, u.platform, u.created_at, u.last_active_at,
-      a.health_score, a.steps, a.water_ml, a.sleep_minutes, a.workouts, a.date AS activity_date
+      a.health_score, a.steps, a.water_ml, a.sleep_minutes, a.workouts, a.date AS activity_date,
+      m.meals_count, m.avg_meal_kcal
     FROM users u
     LEFT JOIN LATERAL (
       SELECT * FROM daily_activity WHERE user_id = u.id ORDER BY date DESC LIMIT 1
     ) a ON true
+    LEFT JOIN LATERAL (
+      SELECT COUNT(*)::int AS meals_count,
+        COALESCE(ROUND(AVG(total_kcal)), 0)::int AS avg_meal_kcal
+      FROM meal_photos WHERE user_id = u.id
+    ) m ON true
     WHERE (${search} = '' OR lower(u.name) LIKE ${like} OR lower(u.email) LIKE ${like})
       AND (${platform} = '' OR u.platform = ${platform})
     ORDER BY u.last_active_at DESC
@@ -29,6 +35,8 @@ export async function GET(req) {
       platform: u.platform,
       createdAt: new Date(u.created_at).toISOString(),
       lastActiveAt: new Date(u.last_active_at).toISOString(),
+      mealsCount: u.meals_count ?? 0,
+      avgMealKcal: u.meals_count ? u.avg_meal_kcal : null,
       latest: u.activity_date
         ? {
             date: u.activity_date instanceof Date ? u.activity_date.toISOString().slice(0, 10) : String(u.activity_date).slice(0, 10),

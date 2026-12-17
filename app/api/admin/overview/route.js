@@ -50,6 +50,14 @@ export async function GET(req) {
       COUNT(*) FILTER (WHERE metadata->>'feature' = 'food_scan' AND created_at >= now() - interval '7 days')::int AS ai_food_scan_7d,
       COALESCE(SUM((metadata->>'totalTokens')::int) FILTER (WHERE created_at >= now() - interval '7 days'), 0)::int AS ai_tokens_7d
     FROM activity_events WHERE type = 'ai_usage'`;
+  // Meal Journal: counts/averages only — admin never receives photos.
+  const [meals] = await sql`
+    SELECT
+      COUNT(*)::int AS total_meals,
+      COUNT(*) FILTER (WHERE created_at >= CURRENT_DATE)::int AS meals_today,
+      COUNT(DISTINCT user_id)::int AS meal_users,
+      COALESCE(ROUND(AVG(total_kcal)), 0)::int AS avg_meal_kcal
+    FROM meal_photos`;
   const recent = await sql`
     SELECT id, name, email, platform, created_at, last_active_at FROM users
     ORDER BY created_at DESC LIMIT 8`;
@@ -59,6 +67,7 @@ export async function GET(req) {
       ...totals,
       ...activity,
       ...ai,
+      ...meals,
       ai_source: process.env.GEMINI_API_KEY ? "gemini" : "rules-fallback",
       signups14d: signups,
       activity14d: activitySeries,

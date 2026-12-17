@@ -307,6 +307,7 @@ function Overview({ o, onSelectUser, goUsers }) {
           <StatCard icon="check" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Gemini success (7d)" value={o.ai_success_7d || 0} sub={`${o.ai_fallback_7d || 0} fell back to rules`} />
           <StatCard icon="food" grad="linear-gradient(145deg,#fb7185,#e11d48)" label="Food scans (7d)" value={o.ai_food_scan_7d || 0} sub={`Coach ${o.ai_coach_7d || 0} · Plans ${o.ai_plan_7d || 0}`} />
           <StatCard icon="chart" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label="Tokens (7d)" value={(o.ai_tokens_7d || 0).toLocaleString()} sub="free tier, no billing" />
+          <StatCard icon="camera" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Meal Journal" value={o.total_meals || 0} sub={`${o.meals_today || 0} today · avg ${o.avg_meal_kcal || 0} kcal · counts only, no photos`} />
         </div>
       </section>
 
@@ -362,7 +363,7 @@ function UsersTable({ users, onSelect }) {
       <table className="users">
         <thead><tr>
           <th>User</th><th>Platform</th><th>Joined</th><th>Last active</th>
-          <th>Health Score</th><th>Steps</th><th>Water</th><th>Sleep</th><th>Workouts</th>
+          <th>Health Score</th><th>Steps</th><th>Water</th><th>Sleep</th><th>Workouts</th><th>Meals</th><th>Avg meal kcal</th>
         </tr></thead>
         <tbody>
           {users.map((u) => (
@@ -381,6 +382,8 @@ function UsersTable({ users, onSelect }) {
               <td>{u.latest ? `${(u.latest.waterMl / 1000).toFixed(1)} L` : "—"}</td>
               <td>{u.latest?.sleepMinutes ? `${Math.floor(u.latest.sleepMinutes / 60)}h ${u.latest.sleepMinutes % 60}m` : "—"}</td>
               <td>{u.latest ? u.latest.workouts : "—"}</td>
+              <td>{u.mealsCount ?? 0}</td>
+              <td>{u.avgMealKcal != null ? u.avgMealKcal : "—"}</td>
             </tr>
           ))}
         </tbody>

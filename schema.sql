@@ -54,6 +54,23 @@ CREATE TABLE IF NOT EXISTS food_log (
   fat DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Meal Journal: food photo + AI analysis. food_log_id links the ONE
+-- food_log row that counts this meal in the day total (no double count:
+-- delete removes it, portion PATCH updates it). Admin sees counts only.
+CREATE TABLE IF NOT EXISTS meal_photos (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  image_data TEXT NOT NULL,
+  thumb_data TEXT,
+  mime TEXT NOT NULL DEFAULT 'image/jpeg',
+  description TEXT,
+  ai JSONB NOT NULL DEFAULT '{}'::jsonb,
+  total_kcal INT NOT NULL DEFAULT 0,
+  health_score INT,
+  food_log_id TEXT REFERENCES food_log(id) ON DELETE SET NULL,
+  portion_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS medicines (
   id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -85,3 +102,4 @@ CREATE INDEX IF NOT EXISTS idx_activity_user_date ON daily_activity(user_id, dat
 CREATE INDEX IF NOT EXISTS idx_events_user_created ON activity_events(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_food_user_date ON food_log(user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_meals_user_created ON meal_photos(user_id, created_at DESC);
