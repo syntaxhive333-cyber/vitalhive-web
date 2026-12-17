@@ -1,15 +1,9 @@
 import { ok, fail, requireDb, isAdminRequest, publicUser, mapDay } from "../../../../../lib/server.js";
-import { adminConfigured } from "../../../../../lib/auth.js";
 import { summarize } from "../../../../../lib/health.js";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(req, { params }) {
-  if (!adminConfigured()) {
-    return fail("admin_not_configured", 503, {
-      message: "Admin login not configured — set ADMIN_EMAIL and ADMIN_PASSWORD_HASH in Vercel env.",
-    });
-  }
   if (!isAdminRequest(req)) return fail("Admin sign-in required.", 401);
   const { sql, response } = await requireDb();
   if (response) return response;

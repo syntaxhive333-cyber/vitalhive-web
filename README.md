@@ -59,9 +59,9 @@ Variables (Production) and redeploy. Never paste the key in chat. Until then
 | Name | Purpose |
 | --- | --- |
 | `DATABASE_URL` | Neon Postgres connection string. Provisioned automatically by the Neon–Vercel integration; `POSTGRES_URL` is also accepted. **Never** put it in chat/code/git. |
-| `ADMIN_EMAIL` | Admin dashboard login email. |
-| `ADMIN_PASSWORD_HASH` | scrypt hash of the admin password: `ADMIN_PW='strong-password' npm run hash-admin` |
-| `SESSION_SECRET` | Long random string signing the admin session cookie. |
+| `ADMIN_EMAIL` | Admin dashboard login email. Prefilled and locked on the first-time setup screen. |
+| `ADMIN_PASSWORD_HASH` | **Optional, legacy fallback only.** Normally not needed: the admin password is created once on the `/admin` setup screen and stored as a scrypt hash in Neon (`admin_users`). If set (`ADMIN_PW='strong-password' npm run hash-admin`), it is used only when no DB credential exists, and setup is disabled. |
+| `SESSION_SECRET` | Long random string signing the admin session cookie. Required for admin setup/login. |
 | `GEMINI_API_KEY` | Google Gemini free-tier key (AI Studio). Server-side only; without it AI falls back to rules. |
 | `GEMINI_MODEL_CHAT` | Optional. Default `gemini-3.1-flash-lite`. |
 | `GEMINI_MODEL_VISION` | Optional. Default `gemini-3.1-flash-lite`. |
@@ -69,8 +69,17 @@ Variables (Production) and redeploy. Never paste the key in chat. Until then
 Without `DATABASE_URL`, auth/activity/admin return
 `503 {ok:false,error:"database_pending",…}`, `/api/health` reports
 `db:"pending"`, and the UI shows that state honestly while still rendering the
-design with on-device logging queued for sync. Without admin env, `/admin`
-shows "admin login not configured".
+design with on-device logging queued for sync.
+
+**First-time admin setup:** with `DATABASE_URL`, `ADMIN_EMAIL` and
+`SESSION_SECRET` set (no password hash needed), open `/admin` — it shows a
+one-time "Create admin password" screen (email locked to `ADMIN_EMAIL`,
+password + confirm, 10+ characters). The scrypt hash is stored in Neon
+(`admin_users`, singleton row), you are signed straight in, and the setup
+endpoint permanently refuses afterwards (`409`). Do this promptly after
+deploying, before sharing the dashboard link. Login then checks the DB hash
+first and falls back to `ADMIN_PASSWORD_HASH` if present. Login/setup
+attempts are rate-limited per IP.
 
 ## Connect Neon (one-time)
 
@@ -79,9 +88,10 @@ shows "admin login not configured".
 2. Storage / Marketplace → **Neon** → Install → create/select a free Neon
    project → connect it to `vitalhive-web`. This injects `DATABASE_URL`
    (and friends) into the project env automatically.
-3. Add `ADMIN_EMAIL`, `ADMIN_PASSWORD_HASH`, `SESSION_SECRET` env vars.
+3. Add `ADMIN_EMAIL` and `SESSION_SECRET` env vars (no password hash needed).
 4. Redeploy. Tables auto-create idempotently on first API call
    (`schema.sql` mirrors them). Verify `GET /api/health` → `db:"connected"`.
+5. Open `/admin` and create the admin password on the one-time setup screen.
 
 ## API contract (Android + iOS)
 
@@ -101,7 +111,9 @@ JSON envelope `{ok:true,…}` / `{ok:false,error:"…"}`. Auth: httpOnly cookie
 - `GET|POST /api/medicines {name,dose,times:[]}` · `DELETE /api/medicines?id=`
 - `POST /api/food-scan` (auth; JSON `{imageBase64,mimeType}` or multipart `image`, ≤4 MB JPEG/PNG/WebP) → `{ok,items:[{name,portionGrams,kcal,protein,carbs,fat,confidence}],totalKcal,note,source:"gemini",estimate:true}` — user confirms, then logs via `/api/food-log`
 - `GET /api/health` → `{ok,db:"connected"|"pending",ai:"gemini"|"rules-fallback",version}`
-- Admin: `POST /api/admin/login {email,password}`, `GET /api/admin/overview`,
+- Admin: `GET /api/admin/setup` → `{setupRequired,configured,email}`,
+  `POST /api/admin/setup {email,password,confirmPassword}` (once only, then `409`),
+  `POST /api/admin/login {email,password}`, `GET /api/admin/overview`,
   `GET /api/admin/users?search=&platform=`, `GET /api/admin/users/[id]`
 
 Passwords are scrypt-hashed; session tokens are stored SHA-256-hashed at rest.

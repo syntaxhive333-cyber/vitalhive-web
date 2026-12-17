@@ -14,7 +14,8 @@ const fmtAgo = (iso) => {
 };
 
 export default function AdminPage() {
-  const [state, setState] = useState("loading"); // loading|login|not-configured|db-pending|ready
+  const [state, setState] = useState("loading"); // loading|setup|login|db-pending|ready
+  const [adminEmail, setAdminEmail] = useState("");
   const [overview, setOverview] = useState(null);
   const [users, setUsers] = useState([]);
   const [view, setView] = useState("overview"); // overview|users
@@ -30,13 +31,23 @@ export default function AdminPage() {
   }, [search, platform]);
 
   const load = useCallback(async () => {
+    // First-time setup check: no DB credential and no legacy env hash yet.
+    const setup = await api("/api/admin/setup");
+    if (setup.error === "database_pending" || setup.error === "database_unavailable") {
+      setState("db-pending");
+      return;
+    }
+    if (setup.ok && setup.email) setAdminEmail(setup.email);
+    if (setup.ok && setup.setupRequired) {
+      setState("setup");
+      return;
+    }
     const res = await api("/api/admin/overview");
     if (res.ok) {
       setOverview(res.overview);
       setState("ready");
       loadUsers("", "");
-    } else if (res.error === "admin_not_configured") setState("not-configured");
-    else if (res.error === "database_pending") setState("db-pending");
+    } else if (res.error === "database_pending") setState("db-pending");
     else setState("login");
   }, [loadUsers]);
 
@@ -45,16 +56,14 @@ export default function AdminPage() {
   if (state === "loading") {
     return <div className="center-shell"><div className="splash"><Logo size={72} /><div className="spinner" style={{ borderColor: "rgba(11,107,92,.25)", borderTopColor: "#0b6b5c" }} /></div></div>;
   }
-  if (state === "not-configured" || state === "db-pending") {
+  if (state === "db-pending") {
     return (
       <div className="center-shell">
         <div className="glass glass-strong fade-rise" style={{ padding: 34, maxWidth: 520, width: "100%" }}>
           <Logo size={46} />
           <h1 style={{ fontSize: 25, margin: "20px 0 10px" }}>Admin dashboard</h1>
           <div className="notice-box">
-            {state === "not-configured"
-              ? "Admin login not configured — set ADMIN_EMAIL and ADMIN_PASSWORD_HASH in Vercel env (see README), then redeploy."
-              : "Database connection pending — connect Neon to the vitalhive-web Vercel project so DATABASE_URL is provisioned, then redeploy. No user data exists until then; nothing here is faked."}
+            Database connection pending — connect Neon to the vitalhive-web Vercel project so DATABASE_URL is provisioned, then redeploy. No user data exists until then; nothing here is faked.
           </div>
           <p className="muted" style={{ marginTop: 16, lineHeight: 1.6, fontSize: 14.5 }}>
             This web dashboard is admin-only. Users use the Android app and the iOS app at <Link href="/app">/app</Link>.
@@ -64,8 +73,11 @@ export default function AdminPage() {
       </div>
     );
   }
+  if (state === "setup") {
+    return <AdminSetup email={adminEmail} onDone={load} />;
+  }
   if (state === "login") {
-    return <AdminLogin onDone={load} error={error} setError={setError} />;
+    return <AdminLogin onDone={load} error={error} setError={setError} initialEmail={adminEmail} />;
   }
 
   const o = overview || {};
@@ -123,15 +135,67 @@ export default function AdminPage() {
   );
 }
 
-function AdminLogin({ onDone, error, setError }) {
-  const [email, setEmail] = useState("");
+function AdminSetup({ email: lockedEmail, onDone }) {
+  const [email, setEmail] = useState(lockedEmail || "");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async (e) => {
+    e.preventDefault();
+    if (password.length < 10) { setError("Admin password must be at least 10 characters."); return; }
+    if (password !== confirmPassword) { setError("Passwords do not match."); return; }
+    setBusy(true); setError("");
+    const res = await api("/api/admin/setup", {
+      method: "POST",
+      body: { email: lockedEmail || email, password, confirmPassword },
+    }).catch(() => ({ ok: false, error: "Network error." }));
+    setBusy(false);
+    if (res.ok) onDone();
+    else if (res.status === 409) onDone(); // already created — go to login/dashboard
+    else setError(res.message || res.error || "Setup failed.");
+  };
+  return (
+    <div className="center-shell">
+      <form onSubmit={submit} className="glass glass-strong fade-rise" style={{ padding: 34, maxWidth: 440, width: "100%" }}>
+        <Logo size={46} />
+        <h1 style={{ fontSize: 26, margin: "20px 0 6px" }}>Create admin password</h1>
+        <p className="muted" style={{ fontSize: 14.5, lineHeight: 1.55, marginBottom: 20 }}>
+          One-time setup for the VitalHive admin dashboard. Choose a strong password
+          you will remember — it is stored only as a secure hash, and this setup
+          screen disappears permanently once created.
+        </p>
+        {error && <div className="error-box" style={{ marginBottom: 14 }}>{error}</div>}
+        <div className="field"><label className="label" htmlFor="setup-email">Admin email</label>
+          <input id="setup-email" className="input" type="email" value={lockedEmail || email}
+            onChange={(e) => setEmail(e.target.value)} autoComplete="username"
+            readOnly={Boolean(lockedEmail)} required /></div>
+        <div className="field"><label className="label" htmlFor="setup-pass">Create password</label>
+          <input id="setup-pass" className="input" type="password" value={password}
+            onChange={(e) => setPassword(e.target.value)} autoComplete="new-password"
+            minLength={10} required placeholder="At least 10 characters" /></div>
+        <div className="field"><label className="label" htmlFor="setup-pass2">Confirm password</label>
+          <input id="setup-pass2" className="input" type="password" value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)} autoComplete="new-password"
+            minLength={10} required /></div>
+        <button className="btn btn-primary btn-block" disabled={busy}>{busy ? <span className="spinner" /> : "Create admin password"}</button>
+        <p className="muted small" style={{ textAlign: "center", marginTop: 15 }}>
+          Do this now, before sharing the dashboard link — setup can only be done once.
+        </p>
+      </form>
+    </div>
+  );
+}
+
+function AdminLogin({ onDone, error, setError, initialEmail }) {
+  const [email, setEmail] = useState(initialEmail || "");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setError("");
     const res = await api("/api/admin/login", { method: "POST", body: { email, password } }).catch(() => ({ ok: false, error: "Network error." }));
     setBusy(false);
-    if (res.ok) onDone();
+    if (res.ok || res.setupRequired) onDone();
     else setError(res.message || res.error || "Sign-in failed.");
   };
   return (
