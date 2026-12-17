@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS daily_activity (
   weight_kg DOUBLE PRECISION,
   workouts JSONB NOT NULL DEFAULT '[]'::jsonb,
   health_score INT NOT NULL DEFAULT 0,
+  avg_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 0,
+  max_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 0,
+  tracking_source TEXT CHECK (tracking_source IN ('health_connect','pedometer','gps','motion','manual')),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (user_id, date)
 );
@@ -103,3 +106,14 @@ CREATE INDEX IF NOT EXISTS idx_events_user_created ON activity_events(user_id, c
 CREATE INDEX IF NOT EXISTS idx_food_user_date ON food_log(user_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_meals_user_created ON meal_photos(user_id, created_at DESC);
+
+-- Automatic tracking columns for databases created before they existed
+-- (idempotent; lib/db.js runs the same on first connect).
+ALTER TABLE daily_activity ADD COLUMN IF NOT EXISTS avg_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE daily_activity ADD COLUMN IF NOT EXISTS max_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE daily_activity ADD COLUMN IF NOT EXISTS tracking_source TEXT;
+DO $$ BEGIN
+  ALTER TABLE daily_activity ADD CONSTRAINT daily_activity_tracking_source_check
+    CHECK (tracking_source IN ('health_connect','pedometer','gps','motion','manual'));
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;

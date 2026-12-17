@@ -6,6 +6,10 @@ import { computeHealthScore, computeMissions, computeBadges, computeStreak, norm
 import { morningPlan, eveningReview, coachReply } from "../../lib/coach.js";
 import { searchFoods, nutritionFor } from "../../lib/foods.js";
 import { scaleMealAnalysis } from "../../lib/ai.js";
+import {
+  createStepDetector, distanceKmForSteps, cadenceSpeedKmh, cadenceFromStepTimes,
+  caloriesForSteps, gpsSegment, isAutoSource,
+} from "../../lib/tracking.js";
 
 const todayStr = () => new Date().toISOString().slice(0, 10);
 const GOALS = [
@@ -25,8 +29,46 @@ const WORKOUTS = [
   { id: "meditate", title: "Guided Breathing", minutes: 8, kcal: 10, level: "Easy", photo: PHOTOS.meditate, steps: ["Sit comfortably, shoulders relaxed", "Box breathing: in 4, hold 4, out 4, hold 4", "Let thoughts pass, return to the breath"] },
 ];
 const T = {
-  en: { today: "Today", activity: "Activity", food: "Food", profile: "Profile", coach: "AI Coach", morningPlan: "AI Morning Plan", missions: "Today's missions", streak: "day streak", log: "Log", save: "Save" },
-  ur: { today: "آج", activity: "سرگرمی", food: "کھانا", profile: "پروفائل", coach: "AI کوچ", morningPlan: "صبح کا پلان", missions: "آج کے اہداف", streak: "دن کا سلسلہ", log: "درج کریں", save: "محفوظ کریں" },
+  en: {
+    today: "Today", activity: "Activity", food: "Food", profile: "Profile", coach: "AI Coach",
+    morningPlan: "AI Morning Plan", missions: "Today's missions", streak: "day streak", log: "Log", save: "Save",
+    autoTracking: "Automatic tracking", startTracking: "Start automatic tracking", stopTracking: "Stop tracking",
+    trackingOn: "Tracking on — steps, distance and speed save automatically",
+    permissionNeeded: "Permission needed — tap Start and allow motion access",
+    motionUnavailable: "Motion sensor unavailable on this device/browser",
+    motionNoData: "Waiting for motion sensor data — keep the phone with you while walking",
+    motionDenied: "Motion permission denied — allow Motion & Orientation access for this site in Safari settings, then tap Start again",
+    pausedBackground: "Paused in the background — tracking resumes while VitalHive is open",
+    lastSynced: "Last synced", notSyncedYet: "Not synced yet — saved on this device",
+    speed: "Speed", avgSpeed: "Avg speed", maxSpeed: "Max speed", distance: "Distance",
+    calories: "Calories", active: "Active", steps: "Steps",
+    gpsOn: "GPS on", motionOnly: "Motion sensor (GPS off or denied)",
+    honestNote: "Keep VitalHive open while walking — iOS pauses tracking when the app is in the background. Background counting needs the native iOS app (HealthKit), coming later.",
+    correctManually: "Correct manually",
+    manualNote: "Only if the automatic count looks wrong. The next automatic sync may restore a higher auto-tracked total.",
+  },
+  ur: {
+    today: "آج", activity: "سرگرمی", food: "کھانا", profile: "پروفائل", coach: "AI کوچ",
+    morningPlan: "صبح کا پلان", missions: "آج کے اہداف", streak: "دن کا سلسلہ", log: "درج کریں", save: "محفوظ کریں",
+    autoTracking: "خودکار ٹریکنگ", startTracking: "خودکار ٹریکنگ شروع کریں", stopTracking: "ٹریکنگ بند کریں",
+    trackingOn: "ٹریکنگ جاری ہے — قدم، فاصلہ اور رفتار خود محفوظ ہوتے ہیں",
+    permissionNeeded: "اجازت درکار ہے — Start دبائیں اور موشن کی اجازت دیں",
+    motionUnavailable: "اس ڈیوائس/براؤزر میں موشن سینسر دستیاب نہیں",
+    motionNoData: "موشن سینسر کے ڈیٹا کا انتظار ہے — چلتے وقت فون ساتھ رکھیں",
+    motionDenied: "موشن کی اجازت مسترد ہوئی — Safari سیٹنگز میں اس سائٹ کے لیے Motion & Orientation کی اجازت دیں، پھر دوبارہ Start دبائیں",
+    pausedBackground: "پس منظر میں رکی ہوئی — VitalHive کھلا رکھنے پر ٹریکنگ جاری ہوتی ہے",
+    lastSynced: "آخری مطابقت", notSyncedYet: "ابھی مطابقت نہیں ہوئی — اس ڈیوائس پر محفوظ ہے",
+    speed: "رفتار", avgSpeed: "اوسط رفتار", maxSpeed: "زیادہ سے زیادہ رفتار", distance: "فاصلہ",
+    calories: "کیلوریز", active: "فعال وقت", steps: "قدم",
+    gpsOn: "GPS جاری ہے", motionOnly: "موشن سینسر (GPS بند یا مسترد)",
+    honestNote: "چلتے وقت VitalHive کھلا رکھیں — ایپ پس منظر میں جانے پر iOS ٹریکنگ روک دیتا ہے۔ پس منظر میں گنتی کے لیے native iOS ایپ (HealthKit) درکار ہے، جو بعد میں آئے گی۔",
+    correctManually: "دستی طور پر درست کریں",
+    manualNote: "صرف اس صورت میں جب خودکار گنتی غلط لگے۔ اگلی خودکار مطابقت زیادہ خودکار مجموعہ بحال کر سکتی ہے۔",
+  },
+};
+const SOURCE_LABELS = {
+  health_connect: "Health Connect", pedometer: "Pedometer", gps: "GPS",
+  motion: "Motion sensor", manual: "Manual",
 };
 
 function loadLocal(key, fallback) {
@@ -34,6 +76,366 @@ function loadLocal(key, fallback) {
 }
 function saveLocal(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* private mode */ }
+}
+
+/* ---------------- Automatic tracking (iOS PWA, foreground only) ----------------
+ * Honest platform limit: Safari suspends DeviceMotion + Geolocation when
+ * the PWA is backgrounded / screen locked, so this counts only while
+ * VitalHive is open. It never invents background steps; the UI says so.
+ * Session (base totals + counters) persists in localStorage so reopening
+ * continues today's count; totals merge with the server via max() both
+ * here (base = max(server, persisted)) and in POST /api/activity. */
+const TRACKING_KEY = "vh_tracking_session_v1";
+const freshSession = (userId) => ({
+  date: todayStr(), userId: userId || null,
+  baseSteps: 0, baseDistanceKm: 0, baseCalories: 0, baseActiveMinutes: 0,
+  sessionSteps: 0, gpsMeters: 0, activeMs: 0,
+  cumDistanceKm: 0, cumActiveMs: 0, avgSpeedKmh: 0, maxSpeedKmh: 0,
+  source: null, lastSyncedAt: null, lastSavedSteps: 0, lastSavedAt: 0,
+});
+
+function useAutoTracking({ today, profile, userId, saveAutoActivity, onResume }) {
+  const [status, setStatus] = useState("idle"); // idle|requesting|tracking|paused|denied|unavailable
+  const [motionState, setMotionState] = useState("unknown"); // unknown|receiving|no-data|denied|unavailable
+  const [gpsState, setGpsState] = useState("off"); // off|on|denied|unavailable
+  const [live, setLive] = useState(null);
+
+  const sessionRef = useRef(null);
+  if (sessionRef.current === null) {
+    const saved = typeof window !== "undefined" ? loadLocal(TRACKING_KEY, null) : null;
+    sessionRef.current = saved && saved.date === todayStr() ? { ...freshSession(null), ...saved } : freshSession(null);
+  }
+  const detectorRef = useRef(null);
+  if (!detectorRef.current) detectorRef.current = createStepDetector();
+  const stepTimesRef = useRef([]);
+  const lastStepAtRef = useRef(null);
+  const lastMotionAtRef = useRef(0);
+  const gpsWatchRef = useRef(null);
+  const gpsPrevRef = useRef(null);
+  const gpsSpeedRef = useRef({ kmh: 0, at: 0 });
+  const intervalRef = useRef(null);
+  const wakeLockRef = useRef(null);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const gpsStateRef = useRef(gpsState);
+  gpsStateRef.current = gpsState;
+  const todayRef = useRef(today);
+  todayRef.current = today;
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+  const saveRef = useRef(saveAutoActivity);
+  saveRef.current = saveAutoActivity;
+  const userIdRef = useRef(userId);
+  userIdRef.current = userId;
+  const lastPersistRef = useRef(0);
+
+  const persist = useCallback((force = false) => {
+    const now = Date.now();
+    if (!force && now - lastPersistRef.current < 2000) return;
+    lastPersistRef.current = now;
+    saveLocal(TRACKING_KEY, sessionRef.current);
+  }, []);
+
+  const totals = useCallback(() => {
+    const s = sessionRef.current;
+    const p = profileRef.current || {};
+    const sessionDistanceKm = Math.max(
+      s.gpsMeters / 1000,
+      distanceKmForSteps(s.sessionSteps, p.heightCm)
+    );
+    const steps = s.baseSteps + s.sessionSteps;
+    const distanceKm = Math.max(s.baseDistanceKm + sessionDistanceKm, distanceKmForSteps(steps, p.heightCm));
+    const calories = s.baseCalories + caloriesForSteps(s.sessionSteps, p.weightKg);
+    const activeMinutes = Math.round(s.baseActiveMinutes + s.activeMs / 60000);
+    const totalActiveMs = s.cumActiveMs + s.activeMs;
+    const avgSpeedKmh = totalActiveMs > 20000
+      ? (s.cumDistanceKm + sessionDistanceKm) / (totalActiveMs / 3600000)
+      : (s.avgSpeedKmh || todayRef.current?.avgSpeedKmh || 0);
+    const now = Date.now();
+    const gpsFresh = gpsStateRef.current === "on" && now - gpsSpeedRef.current.at < 15000 && gpsSpeedRef.current.kmh > 0.5;
+    const cadence = cadenceFromStepTimes(stepTimesRef.current, now);
+    const currentSpeedKmh = statusRef.current === "tracking"
+      ? (gpsFresh ? gpsSpeedRef.current.kmh : cadenceSpeedKmh(cadence, p.heightCm))
+      : 0;
+    return {
+      steps, distanceKm, calories, activeMinutes,
+      avgSpeedKmh, maxSpeedKmh: Math.max(s.maxSpeedKmh, todayRef.current?.maxSpeedKmh || 0),
+      currentSpeedKmh, sessionSteps: s.sessionSteps, sessionDistanceKm,
+      source: gpsStateRef.current === "on" ? "gps" : (s.source || todayRef.current?.trackingSource || null),
+      lastSyncedAt: s.lastSyncedAt,
+    };
+  }, []);
+
+  const refreshLive = useCallback(() => setLive(totals()), [totals]);
+
+  useEffect(() => { refreshLive(); }, [refreshLive, today?.steps, today?.distanceKm]);
+
+  /** Absorb session counters into base totals, merged with the server day
+   *  via max() so another device / background sync can only raise the day. */
+  const reconcile = useCallback(() => {
+    const s = sessionRef.current;
+    if (s.date !== todayStr() || (s.userId && userIdRef.current && s.userId !== userIdRef.current)) {
+      sessionRef.current = freshSession(userIdRef.current);
+    }
+    const cur = totals();
+    const day = todayRef.current || {};
+    const next = sessionRef.current;
+    next.userId = userIdRef.current || next.userId;
+    next.baseSteps = Math.max(day.steps || 0, cur.steps);
+    next.baseDistanceKm = Math.max(day.distanceKm || 0, cur.distanceKm);
+    next.baseCalories = Math.max(day.calories || 0, cur.calories);
+    next.baseActiveMinutes = Math.max(day.activeMinutes || 0, cur.activeMinutes);
+    next.maxSpeedKmh = Math.max(day.maxSpeedKmh || 0, cur.maxSpeedKmh);
+    if (!next.avgSpeedKmh && day.avgSpeedKmh) next.avgSpeedKmh = day.avgSpeedKmh;
+    next.cumDistanceKm += cur.sessionDistanceKm;
+    next.cumActiveMs += next.activeMs;
+    next.sessionSteps = 0;
+    next.gpsMeters = 0;
+    next.activeMs = 0;
+    // If the persisted total is ahead of the server (offline when the app
+    // closed), stay "dirty" so the next auto-save re-sends the day totals.
+    next.lastSavedSteps = Math.min(next.baseSteps, day.steps || 0);
+    persist(true);
+    refreshLive();
+  }, [totals, persist, refreshLive]);
+
+  // Server total jumped ahead while tracking (e.g. Android background sync):
+  // raise the base so live counting continues from the higher total.
+  useEffect(() => {
+    if (status !== "tracking" || !today) return;
+    const cur = totals();
+    const s = sessionRef.current;
+    let changed = false;
+    if ((today.steps || 0) > cur.steps) { s.baseSteps += today.steps - cur.steps; changed = true; }
+    if ((today.distanceKm || 0) > cur.distanceKm) { s.baseDistanceKm += today.distanceKm - cur.distanceKm; changed = true; }
+    if ((today.calories || 0) > cur.calories) { s.baseCalories += today.calories - cur.calories; changed = true; }
+    if (changed) { persist(true); refreshLive(); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [today?.steps, today?.distanceKm, today?.calories, status]);
+
+  const maybeSave = useCallback(async (force = false) => {
+    const s = sessionRef.current;
+    const cur = totals();
+    const now = Date.now();
+    const stepsSinceSave = cur.steps - s.lastSavedSteps;
+    const due = force
+      ? stepsSinceSave !== 0 || cur.sessionSteps > 0
+      : stepsSinceSave >= 50 || (stepsSinceSave > 0 && now - s.lastSavedAt >= 30000);
+    if (!due) return;
+    s.lastSavedAt = now;
+    s.lastSavedSteps = cur.steps;
+    s.source = gpsStateRef.current === "on" ? "gps" : "motion";
+    if (cur.avgSpeedKmh > 0) s.avgSpeedKmh = cur.avgSpeedKmh;
+    s.maxSpeedKmh = Math.max(s.maxSpeedKmh, cur.maxSpeedKmh, cur.currentSpeedKmh);
+    persist(true);
+    const synced = await saveRef.current({
+      steps: cur.steps,
+      distanceKm: Math.round(cur.distanceKm * 1000) / 1000,
+      calories: cur.calories,
+      activeMinutes: cur.activeMinutes,
+      avgSpeedKmh: Math.round(cur.avgSpeedKmh * 100) / 100,
+      maxSpeedKmh: Math.round(s.maxSpeedKmh * 100) / 100,
+      trackingSource: s.source,
+    }).catch(() => false);
+    if (synced) {
+      s.lastSyncedAt = new Date().toISOString();
+      persist(true);
+    }
+    refreshLive();
+  }, [totals, persist, refreshLive]);
+
+  const onMotion = useCallback((event) => {
+    const acc = event.accelerationIncludingGravity?.x != null
+      ? event.accelerationIncludingGravity
+      : event.acceleration;
+    if (!acc || acc.x == null) return;
+    lastMotionAtRef.current = Date.now();
+    setMotionState((prev) => (prev === "receiving" ? prev : "receiving"));
+    const t = Date.now();
+    if (detectorRef.current.push({ x: acc.x, y: acc.y, z: acc.z, t })) {
+      const s = sessionRef.current;
+      if (s.date !== todayStr()) { reconcile(); }
+      const gap = lastStepAtRef.current ? t - lastStepAtRef.current : 0;
+      if (gap > 0 && gap < 4000) s.activeMs += gap;
+      lastStepAtRef.current = t;
+      stepTimesRef.current = [...stepTimesRef.current.slice(-19), t];
+      s.sessionSteps += 1;
+      const speed = cadenceSpeedKmh(
+        cadenceFromStepTimes(stepTimesRef.current, t), profileRef.current?.heightCm
+      );
+      if (speed > s.maxSpeedKmh && gpsStateRef.current !== "on") s.maxSpeedKmh = speed;
+      persist();
+      refreshLive();
+      maybeSave(false);
+    }
+  }, [persist, refreshLive, maybeSave, reconcile]);
+
+  const onGps = useCallback((pos) => {
+    const point = {
+      lat: pos.coords.latitude, lon: pos.coords.longitude,
+      t: pos.timestamp || Date.now(), accuracy: pos.coords.accuracy,
+    };
+    const seg = gpsSegment(gpsPrevRef.current, point);
+    if (seg.meters > 0) {
+      const s = sessionRef.current;
+      s.gpsMeters += seg.meters;
+      const deviceSpeedKmh = pos.coords.speed != null && pos.coords.speed >= 0
+        ? pos.coords.speed * 3.6 : seg.speedKmh;
+      const prev = gpsSpeedRef.current.kmh;
+      gpsSpeedRef.current = { kmh: prev ? prev * 0.6 + deviceSpeedKmh * 0.4 : deviceSpeedKmh, at: Date.now() };
+      if (gpsSpeedRef.current.kmh > s.maxSpeedKmh) s.maxSpeedKmh = gpsSpeedRef.current.kmh;
+      // GPS-only movement (no steps detected) still counts as active time.
+      if (!lastStepAtRef.current || Date.now() - lastStepAtRef.current > 4000) {
+        const dt = gpsPrevRef.current ? point.t - gpsPrevRef.current.t : 0;
+        if (dt > 0 && dt < 15000) s.activeMs += dt;
+      }
+      gpsPrevRef.current = point;
+      persist();
+      refreshLive();
+      maybeSave(false);
+    } else if (!gpsPrevRef.current || (point.accuracy ?? 999) <= 50) {
+      // Keep a fresh anchor even when the segment itself was jitter, but
+      // never anchor on a poor-accuracy fix (it would fake a jump later).
+      if (!gpsPrevRef.current || point.t - gpsPrevRef.current.t > 10000) gpsPrevRef.current = point;
+    }
+  }, [persist, refreshLive, maybeSave]);
+
+  const acquireWakeLock = useCallback(async () => {
+    try {
+      if ("wakeLock" in navigator && !wakeLockRef.current) {
+        wakeLockRef.current = await navigator.wakeLock.request("screen");
+        wakeLockRef.current.addEventListener?.("release", () => { wakeLockRef.current = null; });
+      }
+    } catch { /* wake lock is best-effort */ }
+  }, []);
+
+  const teardownSensors = useCallback(() => {
+    window.removeEventListener("devicemotion", onMotion);
+    if (gpsWatchRef.current != null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(gpsWatchRef.current);
+    }
+    gpsWatchRef.current = null;
+    if (intervalRef.current) clearInterval(intervalRef.current);
+    intervalRef.current = null;
+    try { wakeLockRef.current?.release(); } catch { /* noop */ }
+    wakeLockRef.current = null;
+  }, [onMotion]);
+
+  const start = useCallback(async () => {
+    if (statusRef.current === "tracking" || statusRef.current === "requesting") return;
+    setStatus("requesting");
+    // iOS Safari: DeviceMotionEvent.requestPermission() must be called from
+    // the tap handler — do it before any other await in this function.
+    let motionGranted = false;
+    let motionDenied = false;
+    if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+      try {
+        motionGranted = (await DeviceMotionEvent.requestPermission()) === "granted";
+        motionDenied = !motionGranted;
+      } catch { motionDenied = true; }
+    } else if (typeof DeviceMotionEvent !== "undefined") {
+      motionGranted = true; // non-iOS: no permission API; data may still be absent
+    }
+    reconcile();
+    detectorRef.current.reset();
+    stepTimesRef.current = [];
+    lastStepAtRef.current = null;
+    gpsPrevRef.current = null;
+    gpsSpeedRef.current = { kmh: 0, at: 0 };
+    lastMotionAtRef.current = 0;
+
+    if (motionGranted) {
+      window.addEventListener("devicemotion", onMotion);
+      setMotionState("no-data");
+    } else {
+      setMotionState(motionDenied ? "denied" : "unavailable");
+    }
+
+    let gpsStarted = false;
+    if (navigator.geolocation) {
+      gpsStarted = true;
+      gpsWatchRef.current = navigator.geolocation.watchPosition(
+        (pos) => { setGpsState("on"); onGps(pos); },
+        (err) => setGpsState(err.code === 1 ? "denied" : "unavailable"),
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
+      );
+    } else setGpsState("unavailable");
+
+    if (!motionGranted && !gpsStarted) {
+      setStatus(motionDenied ? "denied" : "unavailable");
+      return;
+    }
+    setStatus("tracking");
+    acquireWakeLock();
+    intervalRef.current = setInterval(() => {
+      if (sessionRef.current.date !== todayStr()) reconcile();
+      if (motionGranted && lastMotionAtRef.current && Date.now() - lastMotionAtRef.current > 8000) {
+        setMotionState("no-data");
+      }
+      refreshLive(); // speed decays to 0 when the user stops
+      maybeSave(false);
+    }, 1000);
+  }, [reconcile, onMotion, onGps, acquireWakeLock, refreshLive, maybeSave]);
+
+  const stop = useCallback(async (save = true) => {
+    teardownSensors();
+    setStatus("idle");
+    setGpsState("off");
+    if (save) await maybeSave(true);
+    reconcile();
+  }, [teardownSensors, maybeSave, reconcile]);
+
+  const resetSession = useCallback(() => {
+    teardownSensors();
+    sessionRef.current = freshSession(userIdRef.current);
+    saveLocal(TRACKING_KEY, sessionRef.current);
+    setStatus("idle");
+    setGpsState("off");
+    refreshLive();
+  }, [teardownSensors, refreshLive]);
+
+  // Background: Safari suspends sensors — save what we have and say paused.
+  // Foreground again: relearn gravity baseline, drop stale GPS anchor so
+  // the gap is never counted as distance, refresh server totals, resume.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (statusRef.current === "tracking") {
+          setStatus("paused");
+          persist(true);
+          maybeSave(true);
+          try { wakeLockRef.current?.release(); } catch { /* noop */ }
+          wakeLockRef.current = null;
+        }
+      } else if (statusRef.current === "paused") {
+        detectorRef.current.reset();
+        stepTimesRef.current = [];
+        lastStepAtRef.current = null;
+        gpsPrevRef.current = null;
+        gpsSpeedRef.current = { kmh: 0, at: 0 };
+        setStatus("tracking");
+        acquireWakeLock();
+        if (onResume) onResume().then(() => reconcile()).catch(() => {});
+        refreshLive();
+      }
+    };
+    const onPageHide = () => { persist(true); if (statusRef.current === "tracking") maybeSave(true); };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [persist, maybeSave, acquireWakeLock, onResume, reconcile, refreshLive]);
+
+  useEffect(() => () => teardownSensors(), [teardownSensors]);
+
+  return {
+    status, motionState, gpsState,
+    live: live || totals(),
+    start, stop, resetSession,
+    isTracking: status === "tracking" || status === "paused",
+  };
 }
 
 export default function VitalHiveApp() {
@@ -118,7 +520,9 @@ export default function VitalHiveApp() {
   }, []);
 
   const enqueue = (item) => {
-    const q = [...loadLocal("vh_queue", []), item];
+    const existing = loadLocal("vh_queue", []);
+    const kept = item.dedupeKey ? existing.filter((x) => x.dedupeKey !== item.dedupeKey) : existing;
+    const q = [...kept, item];
     saveLocal("vh_queue", q);
     setQueue(q);
   };
@@ -151,6 +555,47 @@ export default function VitalHiveApp() {
     }
   };
 
+  /** Auto-tracking auto-save: optimistic max-merge locally, POST day totals
+   *  with trackingSource; offline/local queues ONE deduped entry. Returns
+   *  true only when the server confirmed (drives "Last synced"). */
+  const saveAutoActivity = async (patch) => {
+    const date = todayStr();
+    setDays((prev) => {
+      const cur = prev.find((d) => d.date === date) || { date, steps: 0, distanceKm: 0, calories: 0, activeMinutes: 0, waterMl: 0, sleepMinutes: 0, workouts: [] };
+      const merged = {
+        ...cur,
+        steps: Math.max(cur.steps || 0, patch.steps || 0),
+        distanceKm: Math.max(cur.distanceKm || 0, patch.distanceKm || 0),
+        calories: Math.max(cur.calories || 0, patch.calories || 0),
+        activeMinutes: Math.max(cur.activeMinutes || 0, patch.activeMinutes || 0),
+        avgSpeedKmh: patch.avgSpeedKmh > 0 ? patch.avgSpeedKmh : (cur.avgSpeedKmh || 0),
+        maxSpeedKmh: Math.max(cur.maxSpeedKmh || 0, patch.maxSpeedKmh || 0),
+        trackingSource: patch.trackingSource,
+      };
+      merged.healthScore = computeHealthScore(merged, profile);
+      const next = [...prev.filter((d) => d.date !== date), merged].sort((a, b) => a.date.localeCompare(b.date));
+      saveLocal("vh_days_cache", next);
+      return next;
+    });
+    if (localMode || dbState !== "connected") {
+      enqueue({ path: "/api/activity", method: "POST", body: { date, ...patch }, dedupeKey: `auto-tracking-${date}` });
+      return false;
+    }
+    const res = await api("/api/activity", { method: "POST", body: { date, ...patch } }).catch(() => ({ ok: false }));
+    if (res.ok) {
+      setServerSummary({ streak: res.streak, missions: res.missions, badges: res.badges });
+      setDays((prev) => prev.map((d) => (d.date === res.day.date ? res.day : d)));
+      return true;
+    }
+    enqueue({ path: "/api/activity", method: "POST", body: { date, ...patch }, dedupeKey: `auto-tracking-${date}` });
+    return false;
+  };
+
+  const tracker = useAutoTracking({
+    today, profile, userId: user?.id || null,
+    saveAutoActivity, onResume: refreshActivity,
+  });
+
   const onAuthed = async (authedUser, isNew) => {
     setUser(authedUser);
     setLocalMode(false);
@@ -162,6 +607,8 @@ export default function VitalHiveApp() {
   };
 
   const signOut = async () => {
+    if (tracker.isTracking) await tracker.stop(true);
+    tracker.resetSession();
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     setUser(null); setLocalMode(false); setDays([]); setServerSummary(null); setPhase("auth"); setTab("today");
   };
@@ -232,10 +679,10 @@ export default function VitalHiveApp() {
 
             {tab === "today" && (
               <TodayScreen user={user} profile={profile} today={today} score={score} streak={streak}
-                missions={missions} t={t} go={setTab} logActivity={logActivity} localMode={localMode} dbState={dbState} />
+                missions={missions} t={t} go={setTab} logActivity={logActivity} localMode={localMode} dbState={dbState} tracker={tracker} />
             )}
             {tab === "activity" && (
-              <ActivityScreen days={days} today={today} profile={profile} logActivity={logActivity} go={setTab} />
+              <ActivityScreen days={days} today={today} profile={profile} logActivity={logActivity} go={setTab} tracker={tracker} t={t} />
             )}
             {tab === "coach" && (
               <CoachScreen user={user} profile={profile} today={today} days={days} localMode={localMode} dbState={dbState} />
@@ -378,8 +825,117 @@ function Onboarding({ user, onDone }) {
   );
 }
 
+/* ---------------- Automatic tracking card (Today + Activity) ---------------- */
+function AutoTrackingCard({ tracker, today, profile, t }) {
+  const live = tracker.live || {};
+  const steps = Math.max(today.steps || 0, live.steps || 0);
+  const distanceKm = Math.max(today.distanceKm || 0, live.distanceKm || 0);
+  const calories = Math.max(today.calories || 0, live.calories || 0);
+  const activeMinutes = Math.max(today.activeMinutes || 0, live.activeMinutes || 0);
+  const avgSpeedKmh = live.avgSpeedKmh > 0 ? live.avgSpeedKmh : (today.avgSpeedKmh || 0);
+  const maxSpeedKmh = Math.max(today.maxSpeedKmh || 0, live.maxSpeedKmh || 0);
+  const source = tracker.isTracking ? live.source : (today.trackingSource || live.source);
+  const showAuto = tracker.isTracking || isAutoSource(today.trackingSource);
+  const statusText =
+    tracker.status === "tracking"
+      ? (tracker.motionState === "denied" ? t.motionDenied
+        : tracker.motionState === "unavailable" ? t.motionUnavailable
+        : tracker.motionState === "no-data" && tracker.gpsState !== "on" ? t.motionNoData
+        : t.trackingOn)
+      : tracker.status === "paused" ? t.pausedBackground
+      : tracker.status === "denied" ? t.motionDenied
+      : tracker.status === "unavailable" ? t.motionUnavailable
+      : tracker.status === "requesting" ? t.permissionNeeded
+      : t.permissionNeeded;
+  const lastSynced = live.lastSyncedAt
+    ? `${t.lastSynced} ${new Date(live.lastSyncedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : t.notSyncedYet;
+  const mini = [
+    [t.avgSpeed, avgSpeedKmh > 0 ? `${avgSpeedKmh.toFixed(1)} km/h` : "—"],
+    [t.maxSpeed, maxSpeedKmh > 0 ? `${maxSpeedKmh.toFixed(1)} km/h` : "—"],
+    [t.active, `${activeMinutes} min`],
+    [t.calories, `${calories} kcal`],
+  ];
+  return (
+    <section className="glass glass-strong" style={{ padding: 20, marginTop: 16 }} aria-label={t.autoTracking}>
+      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <div className="icon-tile" style={{ background: "linear-gradient(145deg,#14c38e,#0b6b5c)" }}>
+          <Icon name="route" size={22} />
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <strong style={{ fontSize: 16 }}>{t.autoTracking}</strong>
+          <div className="muted small" style={{ marginTop: 2 }}>
+            {source ? SOURCE_LABELS[source] || source : t.motionOnly}
+            {tracker.isTracking ? ` · ${tracker.gpsState === "on" ? t.gpsOn : t.motionOnly}` : ""}
+          </div>
+        </div>
+        {showAuto && (
+          <span className="chip on" style={{ background: "linear-gradient(135deg,#a3e635,#14c38e)", color: "#064e43", borderColor: "transparent", fontWeight: 900, letterSpacing: ".06em" }}>
+            AUTO
+          </span>
+        )}
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1.25fr 1fr 1fr", gap: 12, marginTop: 18, textAlign: "center" }}>
+        <div>
+          <div className="num" style={{ fontSize: 34, fontWeight: 800, lineHeight: 1 }}>{steps.toLocaleString()}</div>
+          <div className="muted small" style={{ fontWeight: 700, marginTop: 5 }}>{t.steps}</div>
+        </div>
+        <div>
+          <div className="num" style={{ fontSize: 24, fontWeight: 800, lineHeight: 1.25 }}>{distanceKm.toFixed(2)}<span style={{ fontSize: 13, color: "var(--muted)" }}> km</span></div>
+          <div className="muted small" style={{ fontWeight: 700, marginTop: 5 }}>{t.distance}</div>
+        </div>
+        <div>
+          <div className="num" style={{ fontSize: 24, fontWeight: 800, lineHeight: 1.25, color: tracker.status === "tracking" ? "var(--teal)" : "inherit" }}>
+            {(live.currentSpeedKmh || 0).toFixed(1)}<span style={{ fontSize: 13, color: "var(--muted)" }}> km/h</span>
+          </div>
+          <div className="muted small" style={{ fontWeight: 700, marginTop: 5 }}>{t.speed}</div>
+        </div>
+      </div>
+
+      <div style={{ marginTop: 14 }}>
+        <ProgressBar value={(steps / Math.max(1, profile.stepGoal)) * 100} />
+        <div className="muted small" style={{ marginTop: 6, fontWeight: 700 }}>
+          {steps.toLocaleString()} / {profile.stepGoal.toLocaleString()} {t.steps}
+        </div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 8, marginTop: 14 }}>
+        {mini.map(([label, value]) => (
+          <div key={label} className="glass" style={{ padding: "10px 6px", borderRadius: 15, textAlign: "center" }}>
+            <div className="num" style={{ fontSize: 14.5, fontWeight: 800 }}>{value}</div>
+            <div className="muted" style={{ fontSize: 10.5, fontWeight: 700, marginTop: 3 }}>{label}</div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", gap: 9, marginTop: 16 }}>
+        <span aria-hidden="true" style={{
+          width: 10, height: 10, borderRadius: "50%", flex: "none",
+          background: tracker.status === "tracking" ? "#10b981" : tracker.status === "paused" ? "#f59e0b" : "#cbd5e1",
+          boxShadow: tracker.status === "tracking" ? "0 0 0 5px rgba(16,185,129,.18)" : "none",
+        }} />
+        <span style={{ fontSize: 13.5, fontWeight: 700, lineHeight: 1.45 }}>{statusText}</span>
+      </div>
+      <div className="muted small" style={{ marginTop: 7 }}>{lastSynced}</div>
+
+      {tracker.isTracking ? (
+        <button className="btn btn-amber btn-block" style={{ marginTop: 15 }} onClick={() => tracker.stop(true)}>
+          <Icon name="pause" size={17} /> {t.stopTracking}
+        </button>
+      ) : (
+        <button className="btn btn-primary btn-block" style={{ marginTop: 15 }}
+          disabled={tracker.status === "requesting"} onClick={tracker.start}>
+          <Icon name="play" size={17} /> {t.startTracking}
+        </button>
+      )}
+      <p className="muted small" style={{ lineHeight: 1.55, marginTop: 13 }}>{t.honestNote}</p>
+    </section>
+  );
+}
+
 /* ---------------- Today ---------------- */
-function TodayScreen({ user, profile, today, score, streak, missions, t, go, logActivity, localMode, dbState }) {
+function TodayScreen({ user, profile, today, score, streak, missions, t, go, logActivity, localMode, dbState, tracker }) {
   const hour = new Date().getHours();
   const greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
   const localPlan = useMemo(() => (hour >= 18 ? eveningReview(user, today) : morningPlan(user, today, {})), [user, today, hour]);
@@ -409,15 +965,17 @@ function TodayScreen({ user, profile, today, score, streak, missions, t, go, log
           <div className="chip on"><Icon name="flame" size={14} /> {streak} {t.streak}</div>
           <p style={{ marginTop: 12, lineHeight: 1.55, fontSize: 14.5 }}>
             {score === 0
-              ? "Log steps, water or sleep to earn today's first score points."
+              ? "Start automatic tracking, or log water or sleep to earn today's first score points."
               : score >= 70 ? "Strong day — your habits are compounding. Keep going."
               : "Good start. Water and a short walk lift this fastest."}
           </p>
           <button className="btn btn-primary" style={{ marginTop: 14, padding: "10px 18px", fontSize: 14 }} onClick={() => go("activity")}>
-            Log activity
+            {t.activity}
           </button>
         </div>
       </section>
+
+      <AutoTrackingCard tracker={tracker} today={today} profile={profile} t={t} />
 
       <SectionTitle action={<button className="small" style={{ fontWeight: 800, color: "var(--teal)" }} onClick={() => go("coach")}>Ask coach</button>}>
         {hour >= 18 ? "AI Evening Review" : t.morningPlan}
@@ -441,10 +999,10 @@ function TodayScreen({ user, profile, today, score, streak, missions, t, go, log
 
       <SectionTitle>{t.today} at a glance</SectionTitle>
       <div className="stat-tiles">
-        <StatTile icon="steps" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Steps" value={(today.steps || 0).toLocaleString()} sub={`goal ${profile.stepGoal.toLocaleString()}`} onClick={() => go("activity")} />
+        <StatTile icon="steps" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label={isAutoSource(today.trackingSource) || tracker.isTracking ? "Steps · AUTO" : "Steps"} value={Math.max(today.steps || 0, tracker.live?.steps || 0).toLocaleString()} sub={`goal ${profile.stepGoal.toLocaleString()}`} onClick={() => go("activity")} />
         <StatTile icon="water" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label="Water" value={`${((today.waterMl || 0) / 1000).toFixed(1)} L`} sub={`goal ${(profile.waterGoalMl / 1000).toFixed(1)} L`} onClick={() => go("food")} />
         <StatTile icon="moon" grad="linear-gradient(145deg,#8b7cf6,#6d28d9)" label="Sleep" value={today.sleepMinutes ? `${Math.floor(today.sleepMinutes / 60)}h ${today.sleepMinutes % 60}m` : "—"} sub={`goal ${(profile.sleepGoalMinutes / 60).toFixed(1)}h`} onClick={() => go("sleep")} />
-        <StatTile icon="flame" grad="linear-gradient(145deg,#f59e0b,#f97316)" label="Active" value={`${today.activeMinutes || 0} min`} sub="goal 30 min" onClick={() => go("workouts")} />
+        <StatTile icon="flame" grad="linear-gradient(145deg,#f59e0b,#f97316)" label="Active" value={`${Math.max(today.activeMinutes || 0, tracker.live?.activeMinutes || 0)} min`} sub="goal 30 min" onClick={() => go("workouts")} />
       </div>
 
       <SectionTitle>{t.missions}</SectionTitle>
@@ -488,25 +1046,37 @@ function QuickWater({ today, logActivity }) {
 }
 
 /* ---------------- Activity ---------------- */
-function ActivityScreen({ days, today, profile, logActivity, go }) {
+function ActivityScreen({ days, today, profile, logActivity, go, tracker, t }) {
   const [steps, setSteps] = useState(today.steps || 0);
   const [distanceKm, setDistanceKm] = useState(today.distanceKm || 0);
   const [activeMinutes, setActiveMinutes] = useState(today.activeMinutes || 0);
-  useEffect(() => { setSteps(today.steps || 0); setDistanceKm(today.distanceKm || 0); setActiveMinutes(today.activeMinutes || 0); }, [today.steps, today.distanceKm, today.activeMinutes]);
+  const [showManual, setShowManual] = useState(false);
+  // Seed the correction form from current totals only when it is opened,
+  // so live auto-tracking updates never fight the user's edits.
+  useEffect(() => {
+    if (showManual) {
+      setSteps(Math.max(today.steps || 0, tracker.live?.steps || 0));
+      setDistanceKm(Math.max(today.distanceKm || 0, tracker.live?.distanceKm || 0));
+      setActiveMinutes(Math.max(today.activeMinutes || 0, tracker.live?.activeMinutes || 0));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showManual]);
   const week = useMemo(() => {
     const out = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(); d.setDate(d.getDate() - i);
       const key = d.toISOString().slice(0, 10);
       const found = days.find((x) => x.date === key);
-      out.push({ key, label: "SMTWTFS"[d.getDay()], steps: found?.steps || 0, score: found?.healthScore || 0, isToday: i === 0 });
+      out.push({ key, label: "SMTWTFS"[d.getDay()], steps: i === 0 ? Math.max(found?.steps || 0, tracker.live?.steps || 0) : (found?.steps || 0), score: found?.healthScore || 0, isToday: i === 0 });
     }
     return out;
-  }, [days]);
+  }, [days, tracker.live?.steps]);
   const max = Math.max(profile.stepGoal, ...week.map((d) => d.steps), 1);
   return (
     <div className="fade-rise">
-      <header className="screen-head"><h1 style={{ fontSize: 26 }}>Activity</h1><span className="chip on"><Icon name="steps" size={14} /> {(today.steps || 0).toLocaleString()} today</span></header>
+      <header className="screen-head"><h1 style={{ fontSize: 26 }}>{t.activity}</h1><span className="chip on"><Icon name="steps" size={14} /> {Math.max(today.steps || 0, tracker.live?.steps || 0).toLocaleString()} {t.today.toLowerCase()}{(tracker.isTracking || isAutoSource(today.trackingSource)) ? " · AUTO" : ""}</span></header>
+
+      <AutoTrackingCard tracker={tracker} today={today} profile={profile} t={t} />
 
       <section className="glass glass-strong" style={{ padding: 20 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
@@ -525,7 +1095,7 @@ function ActivityScreen({ days, today, profile, logActivity, go }) {
       </section>
 
       <div style={{ marginTop: 16 }}>
-        <PhotoBanner src={PHOTOS.walk} alt="Morning walk in nature" height={190} title="Morning route" subtitle="Route illustration — GPS tracking isn't enabled in the web app; log your distance below.">
+        <PhotoBanner src={PHOTOS.walk} alt="Morning walk in nature" height={190} title="Morning route" subtitle="Motion + GPS tracking while VitalHive is open — start automatic tracking above.">
           <svg viewBox="0 0 320 60" style={{ width: "100%", marginTop: 8 }} aria-hidden="true">
             <path d="M8 48 C 70 10, 130 58, 190 26 S 290 18, 312 30" fill="none" stroke="#a3e635" strokeWidth="3.5" strokeDasharray="7 7" strokeLinecap="round" />
             <circle cx="8" cy="48" r="6" fill="#fff" /><circle cx="312" cy="30" r="6" fill="#f59e0b" />
@@ -533,14 +1103,20 @@ function ActivityScreen({ days, today, profile, logActivity, go }) {
         </PhotoBanner>
       </div>
 
-      <SectionTitle>Log today</SectionTitle>
-      <section className="glass glass-strong" style={{ padding: 20, display: "grid", gap: 16 }}>
-        <StepperRow icon="steps" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Steps" value={steps} step={500} format={(v) => v.toLocaleString()} onChange={setSteps} />
-        <StepperRow icon="route" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label="Distance" value={distanceKm} step={0.5} format={(v) => `${Number(v).toFixed(1)} km`} onChange={setDistanceKm} />
-        <StepperRow icon="flame" grad="linear-gradient(145deg,#f59e0b,#f97316)" label="Active minutes" value={activeMinutes} step={5} format={(v) => `${v} min`} onChange={setActiveMinutes} />
-        <button className="btn btn-primary btn-block" onClick={() => logActivity({ steps, distanceKm, activeMinutes })}>Save activity</button>
-        <p className="muted small" style={{ lineHeight: 1.5 }}>Health Connect / Apple Health sync arrives with the store apps — for now, logging takes five seconds here.</p>
-      </section>
+      <div style={{ marginTop: 18, textAlign: "center" }}>
+        <button className="btn btn-ghost" style={{ padding: "9px 18px", fontSize: 13.5 }} onClick={() => setShowManual((v) => !v)} aria-expanded={showManual}>
+          {t.correctManually}
+        </button>
+      </div>
+      {showManual && (
+        <section className="glass glass-strong fade-rise" style={{ padding: 20, display: "grid", gap: 16, marginTop: 14 }}>
+          <StepperRow icon="steps" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label={t.steps} value={steps} step={500} format={(v) => v.toLocaleString()} onChange={setSteps} />
+          <StepperRow icon="route" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label={t.distance} value={distanceKm} step={0.5} format={(v) => `${Number(v).toFixed(1)} km`} onChange={setDistanceKm} />
+          <StepperRow icon="flame" grad="linear-gradient(145deg,#f59e0b,#f97316)" label={t.active} value={activeMinutes} step={5} format={(v) => `${v} min`} onChange={setActiveMinutes} />
+          <button className="btn btn-primary btn-block" onClick={() => { logActivity({ steps, distanceKm, activeMinutes, trackingSource: "manual" }); setShowManual(false); }}>{t.save}</button>
+          <p className="muted small" style={{ lineHeight: 1.5 }}>{t.manualNote}</p>
+        </section>
+      )}
 
       <SectionTitle action={<button className="small" style={{ fontWeight: 800, color: "var(--teal)" }} onClick={() => go("workouts")}>All workouts</button>}>Workouts today</SectionTitle>
       <section className="glass" style={{ padding: "8px 18px" }}>

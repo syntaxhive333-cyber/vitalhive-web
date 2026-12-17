@@ -104,7 +104,7 @@ JSON envelope `{ok:true,…}` / `{ok:false,error:"…"}`. Auth: httpOnly cookie
 - `user = {id,name,email,platform,createdAt,lastActiveAt,profile:{goals,age,heightCm,weightKg,stepGoal,waterGoalMl,sleepGoalMinutes,language}}`
 - `PUT /api/profile {profile fields}` → `{ok,user}`
 - `GET /api/activity?days=7` → `{ok,days,streak,missions,badges}`
-- `POST /api/activity {date,steps,distanceKm,calories,activeMinutes,waterMl,sleepMinutes,mood,weightKg,workouts:[{type,minutes,calories}]}` (partial merge, upsert) → `{ok,day,streak,missions,badges}` — `day.healthScore` computed server-side
+- `POST /api/activity {date,steps,distanceKm,calories,activeMinutes,waterMl,sleepMinutes,mood,weightKg,workouts:[{type,minutes,calories}],avgSpeedKmh?,maxSpeedKmh?,trackingSource?}` (partial merge, upsert) → `{ok,day,streak,missions,badges}` — `day.healthScore` computed server-side; `day` also returns `avgSpeedKmh,maxSpeedKmh,trackingSource` (see Automatic tracking below)
 - `POST /api/events {type,metadata}` → `{ok}`
 - `GET /api/coach?kind=morning|evening` → `{ok,title,plan,suggestions,source}` (cached daily) · `POST /api/coach {message,history?}` → `{ok,reply,suggestions,source:"gemini"|"rules"}`
 - `GET /api/foods?q=biryani` → `{ok,foods:[{id,name,kcalPer100g,protein,carbs,fat}]}` (46 desi + everyday items; works even while DB pending)
@@ -119,6 +119,7 @@ JSON envelope `{ok:true,…}` / `{ok:false,error:"…"}`. Auth: httpOnly cookie
 - `PATCH /api/meals/[id] {description?,portionMultiplier?}` → `{ok,meal}` — `portionMultiplier` is absolute vs the original scan (0.5/1/1.5/2); the stored analysis rescales and derived fields recompute.
 - `DELETE /api/meals/[id]` → `{ok,deleted:true,id}`. Ownership on every verb: another user's meal is `404`, same as missing.
 - `GET /api/health` → `{ok,db:"connected"|"pending",ai:"gemini"|"rules-fallback",version}`
+- Admin overview also returns `auto_tracked_today, avg_speed_today, max_speed_today, tracking_sources_today:[{source,users}]`; admin user list `latest` and user-detail `days[]` include `distanceKm,avgSpeedKmh,maxSpeedKmh,trackingSource`
 - Admin: `GET /api/admin/setup` → `{setupRequired,configured,email}`,
   `POST /api/admin/setup {email,password,confirmPassword}` (once only, then `409`),
   `POST /api/admin/login {email,password}`, `GET /api/admin/overview`
@@ -126,6 +127,41 @@ JSON envelope `{ok:true,…}` / `{ok:false,error:"…"}`. Auth: httpOnly cookie
   `GET /api/admin/users?search=&platform=` and `GET /api/admin/users/[id]`
   (both include per-user `mealsCount` + `avgMealKcal` — counts only,
   admin never receives meal photos)
+
+### Automatic activity tracking (steps / distance / speed)
+
+`daily_activity` carries `avg_speed_kmh`, `max_speed_kmh` (default 0) and
+`tracking_source` (`health_connect|pedometer|gps|motion|manual`, null =
+legacy/unknown) — added idempotently in `lib/db.js` + `schema.sql`.
+Clients always send **day totals, never deltas**, with `trackingSource`:
+
+- **Auto source** (`health_connect` Android background, `pedometer`, `gps`,
+  `motion` iOS foreground): `steps/distanceKm/calories/activeMinutes`
+  merge with `max(existing, incoming)` — devices never double-count and a
+  lower total from a closed app never regresses the day. `trackingSource`
+  becomes the latest auto source.
+- **`manual`**: provided totals set exactly (correction may lower them);
+  an existing auto source label is kept.
+- **No source** (legacy / water-only patches): exact-set as before.
+- **Speeds**: `avgSpeedKmh` takes the latest value > 0; `maxSpeedKmh`
+  keeps `max(existing, incoming max, incoming avg)`. Invalid source or a
+  speed outside 0–60 km/h is a `400`. Merge/validation live in
+  `lib/tracking.js` (pure, unit-tested) and are shared by API + clients.
+  Health Score logic is unchanged.
+
+iOS PWA (`/app`): "Start automatic tracking" requests
+`DeviceMotionEvent.requestPermission()` from the tap (iOS Safari
+requirement), counts steps from acceleration magnitude (peak detection,
+gravity-baseline removal, 300 ms refractory, shake rejection — pure
+`createStepDetector` in `lib/tracking.js`), derives distance from stride
+(0.415 × height, else 0.75 m) and current speed from cadence, and uses
+`geolocation.watchPosition` for GPS distance/speed when granted (labelled
+`gps`, else `motion`). Totals auto-save every 30 s or 50 steps (and on
+stop/background), persist in `localStorage` so reopening continues today,
+and merge with server totals via `max()`. **Honest limit:** Safari
+suspends motion/GPS in the background, so iOS tracking is foreground-only
+and the UI says so — background counting needs the native iOS app
+(HealthKit), coming later. Nothing is faked.
 
 ### Meal Journal storage & calorie counting (no double counting)
 

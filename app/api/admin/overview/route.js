@@ -22,8 +22,17 @@ export async function GET(req) {
     SELECT
       COUNT(DISTINCT user_id) FILTER (WHERE date = CURRENT_DATE)::int AS logged_today,
       COALESCE(ROUND(AVG(health_score) FILTER (WHERE date >= CURRENT_DATE - 6)), 0)::int AS avg_score_7d,
-      COALESCE(SUM(steps) FILTER (WHERE date = CURRENT_DATE), 0)::int AS steps_today
+      COALESCE(SUM(steps) FILTER (WHERE date = CURRENT_DATE), 0)::int AS steps_today,
+      COUNT(DISTINCT user_id) FILTER (WHERE date = CURRENT_DATE
+        AND tracking_source IN ('health_connect','pedometer','gps','motion'))::int AS auto_tracked_today,
+      COALESCE(ROUND(AVG(avg_speed_kmh) FILTER (WHERE date = CURRENT_DATE AND avg_speed_kmh > 0)::numeric, 1), 0)::float AS avg_speed_today,
+      COALESCE(MAX(max_speed_kmh) FILTER (WHERE date = CURRENT_DATE), 0)::float AS max_speed_today
     FROM daily_activity`;
+  const trackingSources = await sql`
+    SELECT tracking_source AS source, COUNT(DISTINCT user_id)::int AS users
+    FROM daily_activity
+    WHERE date = CURRENT_DATE AND tracking_source IS NOT NULL
+    GROUP BY tracking_source ORDER BY users DESC`;
   const signups = await sql`
     SELECT to_char(d.day, 'YYYY-MM-DD') AS date,
       COUNT(u.id)::int AS signups,
@@ -69,6 +78,7 @@ export async function GET(req) {
       ...ai,
       ...meals,
       ai_source: process.env.GEMINI_API_KEY ? "gemini" : "rules-fallback",
+      tracking_sources_today: trackingSources,
       signups14d: signups,
       activity14d: activitySeries,
       recentUsers: recent.map((u) => ({

@@ -13,6 +13,15 @@ const fmtAgo = (iso) => {
   return `${Math.round(mins / 1440)}d ago`;
 };
 
+export const SOURCE_LABELS = {
+  health_connect: "Health Connect", pedometer: "Pedometer", gps: "GPS",
+  motion: "Motion sensor", manual: "Manual",
+};
+const sourceLabel = (src) => SOURCE_LABELS[src] || "—";
+const speedLabel = (d) => (d && (d.avgSpeedKmh > 0 || d.maxSpeedKmh > 0)
+  ? `avg ${Number(d.avgSpeedKmh || 0).toFixed(1)} · max ${Number(d.maxSpeedKmh || 0).toFixed(1)} km/h`
+  : "no speed yet");
+
 export default function AdminPage() {
   const [state, setState] = useState("loading"); // loading|setup|login|db-pending|ready
   const [adminEmail, setAdminEmail] = useState("");
@@ -249,6 +258,12 @@ function Overview({ o, onSelectUser, goUsers }) {
         <StatCard icon="activity" grad="linear-gradient(145deg,#f59e0b,#f97316)" label="Active (7 days)" value={o.active_7d || 0} sub={`${o.active_24h || 0} in last 24h · ${o.active_30d || 0} in 30d`} />
         <StatCard icon="heart" grad="linear-gradient(145deg,#fb7185,#e11d48)" label="Avg Health Score (7d)" value={o.avg_score_7d || 0} sub={`${o.logged_today || 0} users logged today`} />
         <StatCard icon="steps" grad="linear-gradient(145deg,#8b7cf6,#6d28d9)" label="Steps logged today" value={(o.steps_today || 0).toLocaleString()} sub="across all users" />
+        <StatCard icon="route" grad="linear-gradient(145deg,#14c38e,#0b6b5c)" label="Auto-tracked today" value={o.auto_tracked_today || 0}
+          sub={(o.tracking_sources_today || []).length
+            ? o.tracking_sources_today.map((x) => `${sourceLabel(x.source)} ${x.users}`).join(" · ")
+            : "no automatic tracking yet today"} />
+        <StatCard icon="activity" grad="linear-gradient(145deg,#38bdf8,#0284c7)" label="Speed today" value={o.avg_speed_today ? `${Number(o.avg_speed_today).toFixed(1)} km/h` : "—"}
+          sub={o.max_speed_today ? `avg across auto-tracked users · fastest ${Number(o.max_speed_today).toFixed(1)} km/h` : "no speed recorded yet today"} />
       </div>
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(320px,1fr))", gap: 16, marginTop: 16 }}>
@@ -363,7 +378,7 @@ function UsersTable({ users, onSelect }) {
       <table className="users">
         <thead><tr>
           <th>User</th><th>Platform</th><th>Joined</th><th>Last active</th>
-          <th>Health Score</th><th>Steps</th><th>Water</th><th>Sleep</th><th>Workouts</th><th>Meals</th><th>Avg meal kcal</th>
+          <th>Health Score</th><th>Steps</th><th>Tracking</th><th>Water</th><th>Sleep</th><th>Workouts</th><th>Meals</th><th>Avg meal kcal</th>
         </tr></thead>
         <tbody>
           {users.map((u) => (
@@ -379,6 +394,10 @@ function UsersTable({ users, onSelect }) {
               <td>{fmtAgo(u.lastActiveAt)}</td>
               <td className="num" style={{ fontWeight: 800 }}>{u.latest ? u.latest.healthScore : "—"}</td>
               <td>{u.latest ? u.latest.steps.toLocaleString() : "—"}</td>
+              <td>{u.latest?.trackingSource ? (
+                <><span className="chip on" style={{ padding: "3px 10px", fontSize: 12 }}>{sourceLabel(u.latest.trackingSource)}</span>
+                <div className="muted small" style={{ marginTop: 4 }}>{speedLabel(u.latest)}</div></>
+              ) : "—"}</td>
               <td>{u.latest ? `${(u.latest.waterMl / 1000).toFixed(1)} L` : "—"}</td>
               <td>{u.latest?.sleepMinutes ? `${Math.floor(u.latest.sleepMinutes / 60)}h ${u.latest.sleepMinutes % 60}m` : "—"}</td>
               <td>{u.latest ? u.latest.workouts : "—"}</td>
@@ -421,6 +440,9 @@ function UserDetail({ id, onBack }) {
             <span className="chip">Joined {fmtDate(u.createdAt)}</span>
             <span className="chip">Last active {fmtAgo(u.lastActiveAt)}</span>
             <span className="chip on"><Icon name="flame" size={13} /> {data.streak} day streak</span>
+            {days.length > 0 && days[days.length - 1].trackingSource && (
+              <span className="chip on"><Icon name="route" size={13} /> {sourceLabel(days[days.length - 1].trackingSource)} · {speedLabel(days[days.length - 1])}</span>
+            )}
             {(u.profile?.goals || []).map((g) => <span key={g} className="chip">{g.replace(/-/g, " ")}</span>)}
           </div>
         </div>
@@ -432,7 +454,7 @@ function UserDetail({ id, onBack }) {
           {days.length === 0 ? <p className="muted" style={{ paddingTop: 10 }}>No activity logged yet.</p> : (
             <div className="week-chart" style={{ height: 140 }}>
               {days.slice(-14).map((d, i) => (
-                <div key={d.date} className="week-col" title={`${d.date}: ${d.steps} steps, score ${d.healthScore}`}>
+                <div key={d.date} className="week-col" title={`${d.date}: ${d.steps} steps, score ${d.healthScore}${d.trackingSource ? `, ${sourceLabel(d.trackingSource)}, ${speedLabel(d)}` : ""}`}>
                   <span className="num small" style={{ fontWeight: 800, color: "var(--muted)" }}>{d.healthScore}</span>
                   <div className="week-bar" style={{ height: `${Math.max(4, ((d.steps || 0) / maxSteps) * 80)}%`, animationDelay: `${i * 0.04}s` }} />
                   <span className="small muted">{d.date.slice(8)}</span>
@@ -449,7 +471,8 @@ function UserDetail({ id, onBack }) {
             <div key={d.date} className="list-row">
               <div style={{ flex: 1 }}>
                 <strong style={{ fontSize: 14 }}>{fmtDate(d.date)}</strong>
-                <div className="muted small">{d.steps.toLocaleString()} steps · {(d.waterMl / 1000).toFixed(1)} L · {d.sleepMinutes ? `${Math.floor(d.sleepMinutes / 60)}h ${d.sleepMinutes % 60}m sleep` : "no sleep"} · {(d.workouts || []).length} workout(s)</div>
+                <div className="muted small">{d.steps.toLocaleString()} steps · {Number(d.distanceKm || 0).toFixed(2)} km · {(d.waterMl / 1000).toFixed(1)} L · {d.sleepMinutes ? `${Math.floor(d.sleepMinutes / 60)}h ${d.sleepMinutes % 60}m sleep` : "no sleep"} · {(d.workouts || []).length} workout(s)</div>
+                <div className="muted small">{d.trackingSource ? `${sourceLabel(d.trackingSource)} · ${speedLabel(d)}` : "tracking source not recorded"}</div>
               </div>
               <span className="num" style={{ fontWeight: 800, fontSize: 18 }}>{d.healthScore}</span>
             </div>

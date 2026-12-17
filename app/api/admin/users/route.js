@@ -12,7 +12,8 @@ export async function GET(req) {
   const like = `%${search}%`;
   const rows = await sql`
     SELECT u.id, u.name, u.email, u.platform, u.created_at, u.last_active_at,
-      a.health_score, a.steps, a.water_ml, a.sleep_minutes, a.workouts, a.date AS activity_date,
+      a.health_score, a.steps, a.distance_km, a.avg_speed_kmh, a.max_speed_kmh, a.tracking_source,
+      a.water_ml, a.sleep_minutes, a.workouts, a.date AS activity_date,
       m.meals_count, m.avg_meal_kcal
     FROM users u
     LEFT JOIN LATERAL (
@@ -42,6 +43,10 @@ export async function GET(req) {
             date: u.activity_date instanceof Date ? u.activity_date.toISOString().slice(0, 10) : String(u.activity_date).slice(0, 10),
             healthScore: u.health_score ?? 0,
             steps: u.steps ?? 0,
+            distanceKm: Number(u.distance_km ?? 0),
+            avgSpeedKmh: Number(u.avg_speed_kmh ?? 0),
+            maxSpeedKmh: Number(u.max_speed_kmh ?? 0),
+            trackingSource: u.tracking_source ?? null,
             waterMl: u.water_ml ?? 0,
             sleepMinutes: u.sleep_minutes ?? 0,
             workouts: Array.isArray(u.workouts) ? u.workouts.length : 0,
